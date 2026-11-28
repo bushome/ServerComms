@@ -12,7 +12,8 @@ Open `ServerComms.Bot.sln` in Visual Studio 2026 and build, or publish a single 
 dotnet publish -c Release -r win-x64
 ```
 
-The exe is in `bin\Release\net10.0\win-x64\publish\`. The server needs the .NET 10 Runtime.
+The exe is in `bin\Release\net10.0\win-x64\publish\`. It bundles the .NET 10 runtime and the
+bot's dependencies, so the server can run it without a separate .NET installation.
 
 ## Install
 

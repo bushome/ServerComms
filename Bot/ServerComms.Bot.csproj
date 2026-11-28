@@ -8,11 +8,12 @@
     <RootNamespace>ServerComms.Bot</RootNamespace>
     <AssemblyName>ServerComms.Bot</AssemblyName>
 
-    <!-- Framework-dependent single-file publish, like the update monitor: the .NET 10 Runtime must be
-         installed on the server. Output: bin/Release/net10.0/win-x64/publish/ -->
-    <RuntimeIdentifiers>win-x64</RuntimeIdentifiers>
-    <SelfContained>false</SelfContained>
+    <!-- Self-contained Windows x64 publish with the .NET 10 runtime bundled.
+         Output: bin/Release/net10.0/win-x64/publish/ -->
+    <RuntimeIdentifier>win-x64</RuntimeIdentifier>
+    <SelfContained>true</SelfContained>
     <PublishSingleFile>true</PublishSingleFile>
+    <DefaultItemExcludes>$(DefaultItemExcludes);out/**</DefaultItemExcludes>
     <!-- Pack native libraries (the runtimes\ folder) into the exe too, so a publish is one file. -->
     <IncludeNativeLibrariesForSelfExtract>true</IncludeNativeLibrariesForSelfExtract>
     <DebugType>embedded</DebugType>
