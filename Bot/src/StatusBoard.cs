@@ -1,4 +1,3 @@
-using System.Text;
 using Discord;
 using Discord.WebSocket;
 
@@ -26,7 +25,7 @@ public sealed class StatusBoard(
     private DateTime _lastPresenceAt = DateTime.MinValue;
     private bool _failing;
 
-    private sealed record Server(string Key, string Name, int Players, double FpsCur, double FpsAvg, long LastHeartbeat, bool Starting);
+    private sealed record Server(string Key, string Name, double FpsCur, double FpsAvg, long LastHeartbeat, bool Starting);
     private sealed record Player(string ServerKey, string Key, long PlayerId, string Name, string SteamName, long TribeId,
         string Tribe, string Platform, string Tag, long JoinedAt, ulong DiscordId);
     private sealed record Snapshot(List<Server> Servers, List<Player> Players, long Now)
@@ -78,7 +77,7 @@ public sealed class StatusBoard(
 
         await using var connection = await db.OpenAsync(ct);
         await using (var command = Database.Command(connection,
-            "SELECT server_key, display_name, players, fps_cur, fps_avg, last_heartbeat, state FROM servers WHERE last_heartbeat >= @forget",
+            "SELECT server_key, display_name, fps_cur, fps_avg, last_heartbeat, state FROM servers WHERE last_heartbeat >= @forget",
             ("@forget", forget)))
         await using (var reader = await command.ExecuteReaderAsync(ct))
         {
@@ -88,8 +87,8 @@ public sealed class StatusBoard(
                 if (hidden.Contains(key))
                     continue;
                 var name = reader.GetString(1);
-                servers.Add(new Server(key, name.Length > 0 ? name : key, reader.GetInt32(2),
-                    reader.GetFloat(3), reader.GetFloat(4), reader.GetInt64(5), reader.GetString(6) == "starting"));
+                servers.Add(new Server(key, name.Length > 0 ? name : key,
+                    reader.GetFloat(2), reader.GetFloat(3), reader.GetInt64(4), reader.GetString(5) == "starting"));
             }
         }
         await using (var command = Database.Command(connection,
@@ -207,14 +206,8 @@ public sealed class StatusBoard(
             }
             else
             {
-                var lines = players.Select(p => PlayerLine(list, p, s.Now, guild)).ToList();
-                body = string.Join('\n', lines);
                 // A field holds 1024 characters including the code fences.
-                while (body.Length > 1010 && lines.Count > 1)
-                {
-                    lines.RemoveAt(lines.Count - 1);
-                    body = string.Join('\n', lines) + $"\n… and {players.Count - lines.Count} more";
-                }
+                body = JoinPlayerLines(players.Select(p => PlayerLine(list, p, s.Now, guild)).ToArray());
             }
             var value = "```\n" + Truncate(body, 1010) + "\n```";
             title = Truncate(title, 256);
@@ -226,6 +219,22 @@ public sealed class StatusBoard(
         if (s.Servers.Count == 0)
             builder.WithDescription(list.Offline);
         return builder.Build();
+    }
+
+    private static string JoinPlayerLines(string[] lines)
+    {
+        var shown = lines.Length;
+        long length = shown - 1;
+        foreach (var line in lines)
+            length += line.Length;
+
+        var suffix = "";
+        while (length + suffix.Length > 1010 && shown > 1)
+        {
+            length -= lines[--shown].Length + 1L;
+            suffix = $"\n… and {lines.Length - shown} more";
+        }
+        return string.Join("\n", lines, 0, shown) + suffix;
     }
 
     private static string PlayerLine(PlayerListOptions list, Player p, long now, SocketGuild? guild)

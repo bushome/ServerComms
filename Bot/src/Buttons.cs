@@ -16,7 +16,7 @@ public sealed class Buttons(
     public Task<bool> HandleSlashAsync(SocketSlashCommand command) => Task.FromResult(false);
 
     private sealed record Link(string PlayerKey, long PlayerId, long TribeId);
-    private sealed record Online(string ServerKey, string Name, string Tribe);
+    private sealed record Online(string ServerKey, string Name);
 
     public async Task<bool> HandleComponentAsync(SocketMessageComponent component)
     {
@@ -190,10 +190,10 @@ public sealed class Buttons(
         var cutoff = DateTimeOffset.UtcNow.ToUnixTimeSeconds() - options.Status.OfflineAfterSeconds;
         await using var connection = await db.OpenAsync(ct);
         await using var command = Database.Command(connection,
-            "SELECT p.server_key, p.name, p.tribe_name FROM players_online p JOIN servers s ON s.server_key = p.server_key " +
+            "SELECT p.server_key, p.name FROM players_online p JOIN servers s ON s.server_key = p.server_key " +
             "WHERE p.player_key = @k AND s.last_heartbeat >= @cutoff LIMIT 1", ("@k", playerKey), ("@cutoff", cutoff));
         await using var reader = await command.ExecuteReaderAsync(ct);
-        return await reader.ReadAsync(ct) ? new Online(reader.GetString(0), reader.GetString(1), reader.GetString(2)) : null;
+        return await reader.ReadAsync(ct) ? new Online(reader.GetString(0), reader.GetString(1)) : null;
     }
 
     private async Task<string> MapNameAsync(string serverKey, CancellationToken ct) =>

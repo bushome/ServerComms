@@ -288,7 +288,7 @@ namespace
 			s.message_color = j.value("message_color", "");
 			s.hide_tribe = j.value("hide_tribe", false);
 		}
-		catch (...) {}
+		catch (...) { return s; }
 		return s;
 	}
 
@@ -308,7 +308,7 @@ namespace
 			for (const FString& g : groups)
 				out.push_back(ToStd(g));
 		}
-		catch (...) {}
+		catch (...) { return out; }
 		return out;
 	}
 
@@ -387,11 +387,12 @@ namespace
 				LoadPrefs(key);
 				if (g_worker)
 				{
-					const PlayerInfo p = it->second;
-					g_worker->Post([key, p](Db& db)
+					const PlayerInfo& joined_player = it->second;
+					g_worker->Post([key, player_id = joined_player.player_id, tribe_id = joined_player.tribe_id,
+						steam_name = joined_player.steam_name](Db& db)
 					{
-						db.Exec("UPDATE links SET player_id=" + std::to_string(p.player_id) + ", tribe_id=" + std::to_string(p.tribe_id) +
-							", steam_name='" + db.Esc(p.steam_name) + "', last_seen=UNIX_TIMESTAMP() WHERE player_key='" + db.Esc(key) + "'");
+						db.Exec("UPDATE links SET player_id=" + std::to_string(player_id) + ", tribe_id=" + std::to_string(tribe_id) +
+							", steam_name='" + db.Esc(steam_name) + "', last_seen=UNIX_TIMESTAMP() WHERE player_key='" + db.Esc(key) + "'");
 					});
 				}
 			}
@@ -576,21 +577,24 @@ namespace
 
 	struct OnlineRow
 	{
-		std::string key, name, steam_name, tribe, discord_tag;
+		std::string name, steam_name, tribe, discord_tag;
 		long long player_id = 0, tribe_id = 0, joined_at = 0;
+
+		bool operator==(const OnlineRow&) const = default;
 	};
 
 	void Heartbeat()
 	{
 		if (!g_worker)
 			return;
-		std::vector<OnlineRow> online;
+		std::vector<std::pair<std::string, OnlineRow>> online;
+		online.reserve(g_players.size());
 		for (auto& [key, p] : g_players)
 		{
 			if (auto* pc = FindOnline(key))
 				Refresh(p, pc, key);
-			const ResolvedStyle st = ResolveStyle(g_cfg.chat.styles, SenderOf(p, key));
-			online.push_back({ key, p.name, p.steam_name, p.tribe, st.discord_tag, p.player_id, p.tribe_id, p.joined_at });
+			ResolvedStyle style = ResolveStyle(g_cfg.chat.styles, SenderOf(p, key));
+			online.emplace_back(key, OnlineRow{ p.name, p.steam_name, p.tribe, std::move(style.discord_tag), p.player_id, p.tribe_id, p.joined_at });
 		}
 		float fps_cur = 0, fps_avg = 0;
 		if (!g_fps_samples.empty())
@@ -603,7 +607,7 @@ namespace
 		const auto map = g_cfg.chat.maps.find(g_server_key);
 		const std::string display = map != g_cfg.chat.maps.end() ? map->second.label : g_server_key;
 
-		g_worker->Post([online, fps_cur, fps_avg, display](Db& db)
+		g_worker->Post([online = std::move(online), fps_cur, fps_avg, display](Db& db) mutable
 		{
 			const std::string k = db.Esc(g_server_key);
 			char fps[64];
@@ -625,30 +629,38 @@ namespace
 			// error the next heartbeat rewrites this map's list in full.
 			// A full rewrite also runs every 20 heartbeats (5 min by default): the MEMORY table empties
 			// when MariaDB restarts, and the reconnect alone wouldn't tell us.
-			static std::unordered_map<std::string, std::string> last; // player_key -> row values
+			static std::unordered_map<std::string, OnlineRow> last; // player_key -> row values
 			static int beats = 0;
 			const bool full = g_roster_full.exchange(false) || ++beats % 20 == 0;
-			std::unordered_map<std::string, std::string> now;
-			for (const auto& o : online)
-				now[o.key] = "('" + k + "','" + db.Esc(o.key) + "'," + std::to_string(o.player_id) + ",'" + db.Esc(o.name) + "','" + db.Esc(o.steam_name) +
-					"'," + std::to_string(o.tribe_id) + ",'" + db.Esc(o.tribe) + "','Steam','" + db.Esc(o.discord_tag) + "'," + std::to_string(o.joined_at) + ")";
+			std::unordered_map<std::string, OnlineRow> current;
+			current.reserve(online.size());
+			for (auto& [key, row] : online)
+				current.emplace(std::move(key), std::move(row));
+
+			std::string gone, upsert;
+			if (!full)
+			{
+				for (const auto& [key, row] : last)
+					if (!current.count(key)) gone += (gone.empty() ? "'" : ",'") + db.Esc(key) + "'";
+			}
+			for (const auto& [key, row] : current)
+			{
+				const auto previous = last.find(key);
+				if (!full && previous != last.end() && previous->second == row)
+					continue;
+
+				upsert += (upsert.empty() ? "('" : ",('") + k + "','" + db.Esc(key) + "'," + std::to_string(row.player_id) +
+					",'" + db.Esc(row.name) + "','" + db.Esc(row.steam_name) + "'," + std::to_string(row.tribe_id) +
+					",'" + db.Esc(row.tribe) + "','Steam','" + db.Esc(row.discord_tag) + "'," + std::to_string(row.joined_at) + ")";
+			}
 			bool ok = true;
 			if (full)
 				ok = db.Exec("DELETE FROM players_online WHERE server_key='" + k + "'") >= 0;
-			std::string gone, upsert;
-			for (const auto& [key, row] : (full ? decltype(last){} : last))
-				if (!now.count(key)) gone += (gone.empty() ? "'" : ",'") + db.Esc(key) + "'";
-			for (const auto& [key, row] : now)
-			{
-				const auto it = last.find(key);
-				if (full || it == last.end() || it->second != row)
-					upsert += (upsert.empty() ? "" : ",") + row;
-			}
 			if (ok && !gone.empty())
 				ok = db.Exec("DELETE FROM players_online WHERE server_key='" + k + "' AND player_key IN (" + gone + ")") >= 0;
 			if (ok && !upsert.empty())
 				ok = db.Exec("REPLACE INTO players_online (server_key, player_key, player_id, name, steam_name, tribe_id, tribe_name, platform, discord_tag, joined_at) VALUES " + upsert) >= 0;
-			if (ok) last = std::move(now);
+			if (ok) last = std::move(current);
 			else g_roster_full = true;
 
 			if (auto rows = db.Query("SELECT player_key, reason, until, muted_by FROM mutes WHERE until IS NULL OR until > UNIX_TIMESTAMP()"))
@@ -656,7 +668,7 @@ namespace
 				std::unordered_map<std::string, Mute> mutes;
 				for (const auto& r : *rows)
 					mutes[Opt(r, 0)] = Mute{ Opt(r, 1), OptI(r, 2), Opt(r, 3) };
-				g_queue.Post([mutes] { g_mutes = mutes; });
+				g_queue.Post([mutes = std::move(mutes)]() mutable { g_mutes = std::move(mutes); });
 			}
 		});
 	}

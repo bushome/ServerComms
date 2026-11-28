@@ -23,7 +23,6 @@ public sealed class Crosschat : BackgroundService
     private const string CursorKey = "crosschat.cursor";
     private const int DiscordLimit = 2000;
 
-    private readonly BotOptions _options;
     private readonly CrosschatOptions _chat;
     private readonly Database _db;
     private readonly BotState _state;
@@ -38,7 +37,6 @@ public sealed class Crosschat : BackgroundService
     public Crosschat(BotOptions options, Database db, BotState state, DatabaseStartup dbStartup,
         DiscordConnection discord, ILogger<Crosschat> logger)
     {
-        _options = options;
         _chat = options.Crosschat;
         _db = db;
         _state = state;
@@ -152,9 +150,7 @@ public sealed class Crosschat : BackgroundService
                 reader.GetString(6), reader.GetString(7), reader.GetString(8))));
         }
         // Discord-only stretches still move the cursor forward (as an empty marker line).
-        if (lines.Count == 0 && lastId > after)
-            lines.Add(new Line(lastId, ""));
-        else if (lines.Count > 0 && lastId > lines[^1].Id)
+        if (lastId > (lines.Count == 0 ? after : lines[^1].Id))
             lines.Add(new Line(lastId, ""));
         return lines;
     }
