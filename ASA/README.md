@@ -8,7 +8,7 @@ for what the plugin does; this file covers building, installing and running the 
 **Shared API checkout (optional):** the project builds against `extern\AsaApi` by default. To build several plugins against one shared AsaApi checkout instead, set the MSBuild property `AsaApiDir` to that folder, for example in a `Directory.Build.props` placed above the repo; the submodule then doesn't need to be checked out.
 
 1. `git submodule update --init --recursive` (fetches `extern/AsaApi`), then build `extern\AsaApi\AsaApi.sln`
-   (Release | x64) for `extern\AsaApi\out_lib\AsaApi.lib`, or copy it from the AsaApi release zip's `Lib` folder.
+   (Release | x64) for `extern\AsaApi\out_lib\AsaApi.lib`, or copy `AsaApi.lib` from the [AsaApi release](https://github.com/bushome/AsaApi/releases)'s `Lib` folder.
 2. Open `ServerComms.sln` in Visual Studio 2026 and build **Release | x64**. vcpkg (bundled with Visual
    Studio) installs fmt and libmariadb from `vcpkg.json` on the first build.
 3. The ready-to-install plugin folder is `out\ServerComms\`.
