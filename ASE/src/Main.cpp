@@ -117,8 +117,19 @@ namespace
 		std::string sender_key;
 		ResolvedStyle style;
 	};
-	std::optional<Restyle> g_restyle;
-	bool g_sending_own = false;
+	thread_local const Restyle* g_restyle = nullptr;
+	thread_local bool g_sending_own = false;
+	std::atomic<DWORD> g_game_thread{0};
+
+	template <typename T>
+	struct ScopedValue
+	{
+		T& value;
+		T previous;
+
+		ScopedValue(T& target, T replacement) : value(target), previous(std::exchange(target, replacement)) {}
+		~ScopedValue() { value = previous; }
+	};
 
 	// -----------------------------------------------------------------------------------------
 	// Helpers
@@ -261,9 +272,8 @@ namespace
 		m.Message = FString(split ? line.body.c_str() : line.text.c_str());
 		m.SendMode = EChatSendMode::GlobalChat;
 		m.SenderIcon = line.icon.empty() ? nullptr : LoadIcon(line.icon);
-		g_sending_own = true;
+		const ScopedValue sending_own(g_sending_own, true);
 		pc->ClientChatMessage(m);
-		g_sending_own = false;
 	}
 
 	std::string StyleJson(const ResolvedStyle& s)
@@ -788,55 +798,62 @@ namespace
 DECLARE_HOOK(AShooterPlayerController_ServerSendChatMessage_Implementation, void, AShooterPlayerController*, FString*, EChatSendMode::Type);
 DECLARE_HOOK(AShooterPlayerController_ClientChatMessage, void, AShooterPlayerController*, FChatMessage);
 
-void Hook_AShooterPlayerController_ServerSendChatMessage_Implementation(AShooterPlayerController* pc, FString* message, EChatSendMode::Type mode)
+// Aquatica PDB 1ea687d3-de66-46b6-9539-7c3a51eb5a46 age 1.
+static_assert(sizeof(FChatMessage) == 144);
+static_assert(offsetof(FChatMessage, Message) == 56 && offsetof(FChatMessage, SenderIcon) == 120);
+static_assert(offsetof(FChatMessage, SenderName) == 0 && offsetof(FChatMessage, SenderTribeName) == 32);
+
+bool RouteChat(AShooterPlayerController* pc, FString* message, EChatSendMode::Type mode,
+               std::optional<Restyle>& restyle)
 {
-	if (!g_alive || !g_world_ready || !pc || !message)
-	{
-		AShooterPlayerController_ServerSendChatMessage_Implementation_original(pc, message, mode);
-		return;
-	}
-	try
-	{
-		const std::wstring text = ToW(*message);
-		if (IsCommand(g_cfg.chat, text))
-		{
-			AShooterPlayerController_ServerSendChatMessage_Implementation_original(pc, message, mode);
-			return;
-		}
-		const std::string key = IdOf(pc);
-		auto it = g_players.find(key);
-		if (key.empty() || it == g_players.end())
-		{
-			AShooterPlayerController_ServerSendChatMessage_Implementation_original(pc, message, mode);
-			return;
-		}
-		PlayerInfo& p = it->second;
-		if (!Allowed(pc, key, p, text))
-			return;
+	const std::wstring text = ToW(*message);
+	if (IsCommand(g_cfg.chat, text))
+		return true;
 
-		const ChatMode chat_mode = ModeOf(mode);
-		if (chat_mode == ChatMode::Global && g_cfg.chat.relay_global)
-		{
-			SendGlobal(pc, key, p, text);
-			return;
-		}
+	const std::string key = IdOf(pc);
+	const auto it = g_players.find(key);
+	if (key.empty() || it == g_players.end())
+		return true;
 
-		// Non-global (or relay off): the game routes it; ClientChatMessage restyles each copy.
-		g_restyle = Restyle{ chat_mode, key, ResolveStyle(g_cfg.chat.styles, SenderOf(p, key)) };
-		AShooterPlayerController_ServerSendChatMessage_Implementation_original(pc, message, mode);
-		g_restyle.reset();
-	}
-	catch (const std::exception& e)
+	PlayerInfo& player = it->second;
+	if (!Allowed(pc, key, player, text))
+		return false;
+
+	const ChatMode chat_mode = ModeOf(mode);
+	if (chat_mode == ChatMode::Global && g_cfg.chat.relay_global)
 	{
-		g_restyle.reset();
-		Log::GetLog()->error("ServerComms: chat hook error: {}", e.what());
-		AShooterPlayerController_ServerSendChatMessage_Implementation_original(pc, message, mode);
+		SendGlobal(pc, key, player, text);
+		return false;
 	}
+
+	restyle = Restyle{chat_mode, key, ResolveStyle(g_cfg.chat.styles, SenderOf(player, key))};
+	return true;
+}
+
+void Hook_AShooterPlayerController_ServerSendChatMessage_Implementation(AShooterPlayerController* pc, FString* message,
+                                                                      EChatSendMode::Type mode)
+{
+	std::optional<Restyle> restyle;
+	if (GetCurrentThreadId() == g_game_thread.load() && g_alive && g_world_ready && pc && message)
+	{
+		try
+		{
+			if (!RouteChat(pc, message, mode, restyle))
+				return;
+		}
+		catch (const std::exception& error)
+		{
+			Log::GetLog()->error("ServerComms: chat hook error: {}", error.what());
+		}
+	}
+
+	const ScopedValue restyle_scope(g_restyle, restyle ? static_cast<const Restyle*>(&*restyle) : nullptr);
+	AShooterPlayerController_ServerSendChatMessage_Implementation_original(pc, message, mode);
 }
 
 void Hook_AShooterPlayerController_ClientChatMessage(AShooterPlayerController* pc, FChatMessage chat)
 {
-	if (g_sending_own || !g_restyle || !pc)
+	if (GetCurrentThreadId() != g_game_thread.load() || g_sending_own || !g_restyle || !pc)
 	{
 		AShooterPlayerController_ClientChatMessage_original(pc, chat);
 		return;
@@ -854,25 +871,25 @@ void Hook_AShooterPlayerController_ClientChatMessage(AShooterPlayerController* p
 			chat.Message = FString(styled.c_str());
 			if (g_cfg.chat.icons_enabled && !g_restyle->style.icon.empty() && g_cfg.chat.safe_icons.count(g_restyle->style.icon))
 				chat.SenderIcon = LoadIcon(g_restyle->style.icon);
-			AShooterPlayerController_ClientChatMessage_original(pc, chat);
-			return;
 		}
+		else
+		{
+			LineInput in;
+			in.mode = g_restyle->mode;
+			in.source_map = g_server_key;
+			in.viewer_map = g_server_key;
+			in.name = ToW(chat.SenderName);
+			in.tribe = ToW(chat.SenderTribeName);
+			in.message = ToW(chat.Message);
+			in.style = g_restyle->style;
+			const FormattedLine line = FormatLine(g_cfg.chat, in);
 
-		LineInput in;
-		in.mode = g_restyle->mode;
-		in.source_map = g_server_key;
-		in.viewer_map = g_server_key;
-		in.name = ToW(chat.SenderName);
-		in.tribe = ToW(chat.SenderTribeName);
-		in.message = ToW(chat.Message);
-		in.style = g_restyle->style;
-		const FormattedLine line = FormatLine(g_cfg.chat, in);
-
-		const bool split = g_cfg.chat.use_sender_field && !line.sender.empty();
-		chat.SenderName = FString(split ? line.sender.c_str() : L"");
-		chat.SenderTribeName = FString(L"");
-		chat.Message = FString(split ? line.body.c_str() : line.text.c_str());
-		chat.SenderIcon = line.icon.empty() ? nullptr : LoadIcon(line.icon);
+			const bool split = g_cfg.chat.use_sender_field && !line.sender.empty();
+			chat.SenderName = FString(split ? line.sender.c_str() : L"");
+			chat.SenderTribeName = FString(L"");
+			chat.Message = FString(split ? line.body.c_str() : line.text.c_str());
+			chat.SenderIcon = line.icon.empty() ? nullptr : LoadIcon(line.icon);
+		}
 	}
 	catch (...) {}
 	AShooterPlayerController_ClientChatMessage_original(pc, chat);
@@ -1408,12 +1425,19 @@ namespace
 		return a.host == b.host && a.port == b.port && a.user == b.user && a.password == b.password && a.database == b.database && a.ssl == b.ssl;
 	}
 
-	void Start()
+	bool Start()
 	{
+		if (g_alive)
+			return true;
 		auto& hooks = ArkApi::GetHooks();
-		hooks.SetHook(kHookSend, &Hook_AShooterPlayerController_ServerSendChatMessage_Implementation,
-			&AShooterPlayerController_ServerSendChatMessage_Implementation_original);
-		hooks.SetHook(kHookClient, &Hook_AShooterPlayerController_ClientChatMessage, &AShooterPlayerController_ClientChatMessage_original);
+		if (!hooks.SetHook(kHookSend, &Hook_AShooterPlayerController_ServerSendChatMessage_Implementation,
+			&AShooterPlayerController_ServerSendChatMessage_Implementation_original))
+			return false;
+		if (!hooks.SetHook(kHookClient, &Hook_AShooterPlayerController_ClientChatMessage, &AShooterPlayerController_ClientChatMessage_original))
+		{
+			hooks.DisableHook(kHookSend, &Hook_AShooterPlayerController_ServerSendChatMessage_Implementation);
+			return false;
+		}
 
 		auto& commands = ArkApi::GetCommands();
 		for (const wchar_t* c : kCommands)
@@ -1430,6 +1454,7 @@ namespace
 		g_alive = true;
 		BeginBoot();
 		commands.AddOnTimerCallback(L"ServerComms_Tick", &Tick);
+		return true;
 	}
 
 	std::string Reload()
@@ -1448,7 +1473,8 @@ namespace
 		if (!g_alive)
 		{
 			g_cfg = std::move(next);
-			Start();
+			if (!Start())
+				return "ServerComms: required chat hooks unavailable, plugin did not start";
 			return "ServerComms: config loaded, plugin started";
 		}
 
@@ -1483,6 +1509,7 @@ namespace
 extern "C" __declspec(dllexport) void Plugin_Init()
 {
 	Log::Get().Init(PROJECT_NAME);
+	g_game_thread.store(GetCurrentThreadId());
 
 	// Registered first and kept even if config.json is broken, so it can be fixed without a restart.
 	auto& commands = ArkApi::GetCommands();
@@ -1499,7 +1526,8 @@ extern "C" __declspec(dllexport) void Plugin_Init()
 		Log::GetLog()->critical("ServerComms: fix config.json and run ServerComms.Reload");
 		return;
 	}
-	Start();
+	if (!Start())
+		Log::GetLog()->error("ServerComms: required chat hooks unavailable, plugin did not start");
 }
 
 extern "C" __declspec(dllexport) void Plugin_Unload()
@@ -1535,5 +1563,5 @@ extern "C" __declspec(dllexport) void Plugin_Unload()
 	}
 	g_queue.Clear();
 	g_players.clear();
-	g_restyle.reset();
+	g_game_thread.store(0);
 }
