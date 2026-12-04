@@ -116,8 +116,9 @@ namespace
 		std::string sender_key;
 		ResolvedStyle style;
 	};
-	std::optional<Restyle> g_restyle;
-	bool g_sending_own = false;
+	thread_local const Restyle* g_restyle = nullptr;
+	thread_local bool g_sending_own = false;
+	std::atomic<DWORD> g_game_thread{0};
 
 	// -----------------------------------------------------------------------------------------
 	// Helpers
@@ -797,94 +798,103 @@ namespace
 DECLARE_HOOK(AShooterPlayerController_ServerSendChatMessage_Implementation, void, AShooterPlayerController*, FString*, EChatSendMode::Type, int);
 DECLARE_HOOK(AShooterPlayerController_ClientChatMessage, void, AShooterPlayerController*, FPrimalChatMessage);
 
-void Hook_AShooterPlayerController_ServerSendChatMessage_Implementation(AShooterPlayerController* pc, FString* message, EChatSendMode::Type mode, int platform)
+namespace
 {
-	if (!g_alive || !g_world_ready || !pc || !message)
-	{
-		AShooterPlayerController_ServerSendChatMessage_Implementation_original(pc, message, mode, platform);
-		return;
-	}
-	try
+	bool PrepareChat(AShooterPlayerController* pc, FString* message, EChatSendMode::Type mode,
+	                 int platform, std::optional<Restyle>& restyle)
 	{
 		const std::wstring text = ToW(*message);
 		if (IsCommand(g_cfg.chat, text))
-		{
-			AShooterPlayerController_ServerSendChatMessage_Implementation_original(pc, message, mode, platform);
-			return;
-		}
+			return true;
+
 		const std::string key = IdOf(pc);
 		auto it = g_players.find(key);
 		if (key.empty() || it == g_players.end())
-		{
-			AShooterPlayerController_ServerSendChatMessage_Implementation_original(pc, message, mode, platform);
-			return;
-		}
-		PlayerInfo& p = it->second;
-		p.platform = PlatformName(platform);
-		if (!Allowed(pc, key, p, text))
-			return;
+			return true;
+
+		PlayerInfo& player = it->second;
+		player.platform = PlatformName(platform);
+		if (!Allowed(pc, key, player, text))
+			return false;
 
 		const ChatMode chat_mode = ModeOf(mode);
 		if (chat_mode == ChatMode::Global && g_cfg.chat.relay_global)
 		{
-			SendGlobal(pc, key, p, text);
-			return;
+			SendGlobal(pc, key, player, text);
+			return false;
 		}
 
-		// Non-global (or relay off): the game routes it; ClientChatMessage restyles each copy.
-		g_restyle = Restyle{ chat_mode, key, ResolveStyle(g_cfg.chat.styles, SenderOf(p, key)) };
-		AShooterPlayerController_ServerSendChatMessage_Implementation_original(pc, message, mode, platform);
-		g_restyle.reset();
+		restyle = Restyle{chat_mode, key, ResolveStyle(g_cfg.chat.styles, SenderOf(player, key))};
+		return true;
 	}
-	catch (const std::exception& e)
+
+	struct RestyleScope
 	{
-		g_restyle.reset();
-		Log::GetLog()->error("ServerComms: chat hook error: {}", e.what());
-		AShooterPlayerController_ServerSendChatMessage_Implementation_original(pc, message, mode, platform);
+		const Restyle* previous;
+		explicit RestyleScope(const Restyle* value) : previous(std::exchange(g_restyle, value)) {}
+		~RestyleScope() { g_restyle = previous; }
+	};
+}
+
+void Hook_AShooterPlayerController_ServerSendChatMessage_Implementation(AShooterPlayerController* pc, FString* message,
+                                                                       EChatSendMode::Type mode, int platform)
+{
+	std::optional<Restyle> restyle;
+	if (g_game_thread.load() == GetCurrentThreadId() && g_alive && g_world_ready && pc && message)
+	{
+		try
+		{
+			if (!PrepareChat(pc, message, mode, platform, restyle))
+				return;
+		}
+		catch (const std::exception& error)
+		{
+			restyle.reset();
+			Log::GetLog()->error("ServerComms: chat preparation failed: {}", error.what());
+		}
 	}
+	const RestyleScope scope(restyle ? &*restyle : nullptr);
+	AShooterPlayerController_ServerSendChatMessage_Implementation_original(pc, message, mode, platform);
 }
 
 void Hook_AShooterPlayerController_ClientChatMessage(AShooterPlayerController* pc, FPrimalChatMessage chat)
 {
-	if (g_sending_own || !g_restyle || !pc)
+	if (!g_sending_own && g_restyle && pc)
 	{
-		AShooterPlayerController_ClientChatMessage_original(pc, chat);
-		return;
-	}
-	try
-	{
-		const auto it = g_players.find(IdOf(pc));
-		if (it != g_players.end() && it->second.ignores.count(g_restyle->sender_key))
-			return;
-
-		if (!g_cfg.chat.nonglobal_full)
+		try
 		{
-			// Game header (name, tribe, mode) untouched; only the message part is styled.
-			const std::wstring styled = StyleMessageOnly(g_cfg.chat, g_restyle->style, ToW(chat.Message));
-			chat.Message = FString(styled.c_str());
-			if (g_cfg.chat.icons_enabled && !g_restyle->style.icon.empty() && g_cfg.chat.safe_icons.count(g_restyle->style.icon))
-				chat.SenderIcon = LoadIcon(g_restyle->style.icon);
-			AShooterPlayerController_ClientChatMessage_original(pc, chat);
-			return;
+			const auto it = g_players.find(IdOf(pc));
+			if (it != g_players.end() && it->second.ignores.count(g_restyle->sender_key))
+				return;
+
+			if (!g_cfg.chat.nonglobal_full)
+			{
+				const std::wstring styled = StyleMessageOnly(g_cfg.chat, g_restyle->style, ToW(chat.Message));
+				chat.Message = FString(styled.c_str());
+				if (g_cfg.chat.icons_enabled && !g_restyle->style.icon.empty() &&
+				    g_cfg.chat.safe_icons.count(g_restyle->style.icon))
+					chat.SenderIcon = LoadIcon(g_restyle->style.icon);
+			}
+			else
+			{
+				LineInput in;
+				in.mode = g_restyle->mode;
+				in.source_map = g_server_key;
+				in.viewer_map = g_server_key;
+				in.name = ToW(chat.SenderName);
+				in.tribe = ToW(chat.SenderTribeName);
+				in.message = ToW(chat.Message);
+				in.style = g_restyle->style;
+				const FormattedLine line = FormatLine(g_cfg.chat, in);
+				const bool split = g_cfg.chat.use_sender_field && !line.sender.empty();
+				chat.SenderName = FString(split ? line.sender.c_str() : L"");
+				chat.SenderTribeName = FString(L"");
+				chat.Message = FString(split ? line.body.c_str() : line.text.c_str());
+				chat.SenderIcon = line.icon.empty() ? nullptr : LoadIcon(line.icon);
+			}
 		}
-
-		LineInput in;
-		in.mode = g_restyle->mode;
-		in.source_map = g_server_key;
-		in.viewer_map = g_server_key;
-		in.name = ToW(chat.SenderName);
-		in.tribe = ToW(chat.SenderTribeName);
-		in.message = ToW(chat.Message);
-		in.style = g_restyle->style;
-		const FormattedLine line = FormatLine(g_cfg.chat, in);
-
-		const bool split = g_cfg.chat.use_sender_field && !line.sender.empty();
-		chat.SenderName = FString(split ? line.sender.c_str() : L"");
-		chat.SenderTribeName = FString(L"");
-		chat.Message = FString(split ? line.body.c_str() : line.text.c_str());
-		chat.SenderIcon = line.icon.empty() ? nullptr : LoadIcon(line.icon);
+		catch (...) {}
 	}
-	catch (...) {}
 	AShooterPlayerController_ClientChatMessage_original(pc, chat);
 }
 
@@ -1501,6 +1511,9 @@ namespace
 
 extern "C" __declspec(dllexport) void Plugin_Init()
 {
+	DWORD idle = 0;
+	if (!g_game_thread.compare_exchange_strong(idle, GetCurrentThreadId()))
+		return;
 	Log::Get().Init(PROJECT_NAME);
 
 	// Registered first and kept even if config.json is broken, so it can be fixed without a restart.
@@ -1521,36 +1534,9 @@ extern "C" __declspec(dllexport) void Plugin_Init()
 	Start();
 }
 
-namespace
-{
-	// plugins.unload runs inside AsaApi's command loop, which iterates a copy of the command list
-	// (Commands.h, CheckCommands). That copy still holds the commands we remove below, and it is only
-	// destroyed after AsaApi has freed this DLL. Destroying them then calls std::function code that lived
-	// in this DLL, an access violation that takes the server down. So hold one extra reference to our own
-	// module and drop it a few seconds later from a thread that ends inside kernel32
-	// (FreeLibraryAndExitThread), never returning into the unloaded DLL.
-	void DeferModuleRelease()
-	{
-		HMODULE self = nullptr;
-		if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
-			reinterpret_cast<LPCWSTR>(&DeferModuleRelease), &self))
-			return;
-		HANDLE thread = CreateThread(nullptr, 0, [](LPVOID module) -> DWORD
-		{
-			Sleep(5000);
-			FreeLibraryAndExitThread(static_cast<HMODULE>(module), 0);
-			return 0; // not reached
-		}, self, 0, nullptr);
-		// No thread: keep the reference. A DLL that stays mapped is harmless; a crash is not.
-		if (thread)
-			CloseHandle(thread);
-	}
-}
-
 extern "C" __declspec(dllexport) void Plugin_Unload()
 {
-	DeferModuleRelease();
-
+	g_game_thread.store(0);
 	auto& commands = AsaApi::GetCommands();
 	commands.RemoveRconCommand(L"ServerComms.Reload");
 	commands.RemoveConsoleCommand(L"ServerComms.Reload");
@@ -1582,5 +1568,5 @@ extern "C" __declspec(dllexport) void Plugin_Unload()
 	}
 	g_queue.Clear();
 	g_players.clear();
-	g_restyle.reset();
+	g_restyle = nullptr;
 }
