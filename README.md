@@ -24,7 +24,7 @@ No new feature sets will be added beyond what is presented here.
 | Folder | Part | Runs on | Player key |
 |---|---|---|---|
 | [`ASA`](ASA/README.md) | ARK: Survival Ascended plugin, [AsaApi](https://github.com/bushome/AsaApi) at `ASA/extern/AsaApi` | each game server | EOS ID |
-| [`ASE`](ASE/README.md) | ARK: Survival Evolved plugin, [AseApi, Aquatica build](https://github.com/bushome/AseApi) at `ASE/extern/AseApi` | each game server | SteamID64 |
+| [`ASE`](ASE/README.md) | ARK: Survival Evolved plugin, [AseApi, Aquatica build](https://github.com/bushome/AseApi-Aquatica) at `ASE/extern/AseApi` | each game server | SteamID64 |
 | [`Bot`](Bot/README.md) | Discord bot (.NET 10, single exe) | one per cluster, outside the server folders | — |
 
 `ASA` and `ASE` are self-contained Visual Studio solutions. `Bot` is a .NET solution. Clone with submodules:

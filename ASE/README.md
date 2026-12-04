@@ -1,6 +1,6 @@
 # ServerComms (ASE)
 
-ARK: Survival Evolved build of ServerComms, for AseApi 3.56 (Aquatica build, [bushome/AseApi](https://github.com/bushome/AseApi)). See the repository README
+ARK: Survival Evolved build of ServerComms, for AseApi 3.56 (Aquatica build, [bushome/AseApi](https://github.com/bushome/AseApi-Aquatica)). See the repository README
 for what the plugin does; this file covers building, installing and running the ASE plugin.
 
 ## Build
