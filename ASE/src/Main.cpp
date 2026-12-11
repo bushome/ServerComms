@@ -41,6 +41,7 @@
 #include "Database.h"
 #include "Schema.h"
 #include "PermissionsApi.h"
+#include "PluginGuards.h"
 
 namespace fs = std::filesystem;
 using namespace ServerComms;
@@ -108,7 +109,16 @@ namespace
 	SpamTracker g_spam;
 	RecentSpeakers g_recent(5);
 	std::vector<float> g_fps_samples;
-	std::vector<std::wstring> g_chat_commands;                 // registered chat command names
+	// Everything registered with the API. Destroying an entry removes its hook, command or callback
+	// (PluginGuards.h), so a failed start, a reload and Plugin_Unload can't leave anything behind.
+	struct Registrations
+	{
+		std::vector<PluginGuards::Registration> reload;   // ServerComms.Reload: kept while config.json is broken
+		std::vector<PluginGuards::HookGuard> hooks;       // the rest only while the plugin runs
+		std::vector<PluginGuards::Registration> runtime;  // admin commands and the timer callback
+		std::vector<PluginGuards::Registration> chat;     // replaced on reload
+	};
+	std::unique_ptr<Registrations> g_registrations;    // created in Plugin_Init, destroyed in Plugin_Unload
 
 	// Set while the game delivers a non-global message we are restyling.
 	struct Restyle
@@ -1065,7 +1075,6 @@ namespace
 
 	void RegisterChatCommands()
 	{
-		auto& commands = ArkApi::GetCommands();
 		const auto& c = g_cfg.chat.commands;
 		const std::pair<std::string, void (*)(AShooterPlayerController*, FString*, EChatSendMode::Type)> list[] = {
 			{ c.link, &CmdLink }, { c.hide_tag, &CmdHideTag }, { c.show_tag, &CmdShowTag }, { c.ignore, &CmdIgnore }, { c.unignore, &CmdUnignore } };
@@ -1074,17 +1083,13 @@ namespace
 			if (name.empty())
 				continue;
 			const std::wstring w = Utf8ToWide(name);
-			commands.AddChatCommand(FString(w.c_str()), fn);
-			g_chat_commands.push_back(w);
+			g_registrations->chat.push_back(PluginGuards::ChatCommand(FString(w.c_str()), fn));
 		}
 	}
 
 	void UnregisterChatCommands()
 	{
-		auto& commands = ArkApi::GetCommands();
-		for (const auto& w : g_chat_commands)
-			commands.RemoveChatCommand(FString(w.c_str()));
-		g_chat_commands.clear();
+		g_registrations->chat.clear();
 	}
 }
 
@@ -1251,10 +1256,7 @@ namespace
 	// and clears its stale online-player rows from before the restart. It runs off the game thread
 	// and only queues work for the database worker. Needs the server key before the world exists, so
 	// it only runs when ServerKey is set in config or on the launch line.
-	std::thread g_boot_thread;
-	std::mutex g_boot_mutex;
-	std::condition_variable g_boot_cv;
-	bool g_booting = false; // guarded by g_boot_mutex
+	std::jthread g_boot_thread;    // stopped and joined in StopBootHeartbeat (also on unload)
 	std::string g_boot_display;    // fixed at boot start: the boot thread never reads g_cfg
 	int g_boot_interval = 15;
 
@@ -1274,34 +1276,24 @@ namespace
 		});
 	}
 
-	void StartBootHeartbeat()
-	{
-		{
-			std::lock_guard lock(g_boot_mutex);
-			g_booting = true;
-		}
-		g_boot_thread = std::thread([]
-		{
-			std::unique_lock lock(g_boot_mutex);
-			while (g_booting)
-			{
-				lock.unlock();
-				PostBootHeartbeat();
-				lock.lock();
-				g_boot_cv.wait_for(lock, std::chrono::seconds(g_boot_interval), [] { return !g_booting; });
-			}
-		});
-	}
-
 	void StopBootHeartbeat()
 	{
+		if (!g_boot_thread.joinable())
+			return;
+		g_boot_thread.request_stop(); // wakes SleepFor at once
+		g_boot_thread.join();
+	}
+
+	void StartBootHeartbeat()
+	{
+		StopBootHeartbeat();
+		const auto interval = std::chrono::seconds(g_boot_interval);
+		g_boot_thread = PluginGuards::StartThread("ServerComms boot heartbeat", [interval](std::stop_token stop)
 		{
-			std::lock_guard lock(g_boot_mutex);
-			g_booting = false;
-		}
-		g_boot_cv.notify_all();
-		if (g_boot_thread.joinable())
-			g_boot_thread.join();
+			do
+				PostBootHeartbeat();
+			while (PluginGuards::SleepFor(stop, interval));
+		});
 	}
 
 	void StartWorker()
@@ -1425,36 +1417,59 @@ namespace
 		return a.host == b.host && a.port == b.port && a.user == b.user && a.password == b.password && a.database == b.database && a.ssl == b.ssl;
 	}
 
+	void StopRunning();
+
 	bool Start()
 	{
 		if (g_alive)
 			return true;
-		auto& hooks = ArkApi::GetHooks();
-		if (!hooks.SetHook(kHookSend, &Hook_AShooterPlayerController_ServerSendChatMessage_Implementation,
-			&AShooterPlayerController_ServerSendChatMessage_Implementation_original))
-			return false;
-		if (!hooks.SetHook(kHookClient, &Hook_AShooterPlayerController_ClientChatMessage, &AShooterPlayerController_ClientChatMessage_original))
+		try
 		{
-			hooks.DisableHook(kHookSend, &Hook_AShooterPlayerController_ServerSendChatMessage_Implementation);
-			return false;
-		}
+			// Both chat hooks are required. A failed SetHook throws, and the catch below undoes the rest.
+			auto& hooks = g_registrations->hooks;
+			hooks.emplace_back(kHookSend, &Hook_AShooterPlayerController_ServerSendChatMessage_Implementation,
+				&AShooterPlayerController_ServerSendChatMessage_Implementation_original);
+			hooks.emplace_back(kHookClient, &Hook_AShooterPlayerController_ClientChatMessage, &AShooterPlayerController_ClientChatMessage_original);
 
-		auto& commands = ArkApi::GetCommands();
-		for (const wchar_t* c : kCommands)
+			auto& runtime = g_registrations->runtime;
+			for (const wchar_t* c : kCommands)
+			{
+				if (std::wstring(c) == L"ServerComms.Reload")
+					continue; // registered once in Plugin_Init
+				runtime.push_back(PluginGuards::RconCommand(c, &OnRcon));
+				runtime.push_back(PluginGuards::ConsoleCommand(c, &OnConsole));
+			}
+			RegisterChatCommands();
+
+			g_world_ready = false;
+			g_tick = 0;
+			g_alive = true;
+			BeginBoot();
+			runtime.push_back(PluginGuards::TimerCallback(L"ServerComms_Tick", &Tick));
+			return true;
+		}
+		catch (const std::exception& e) { Log::GetLog()->error("ServerComms: startup failed: {}", e.what()); }
+		catch (...) { Log::GetLog()->error("ServerComms: startup failed"); }
+		StopRunning();
+		return false;
+	}
+
+	// Undoes Start, after a failed start or on unload: removes the hooks, commands and callbacks, then
+	// stops the boot heartbeat and the worker. The worker runs the jobs still queued (unsent chat) first.
+	void StopRunning()
+	{
+		g_alive = false;
+		g_registrations->chat.clear();
+		g_registrations->runtime.clear();
+		g_registrations->hooks.clear();
+		StopBootHeartbeat();
+		if (g_worker)
 		{
-			if (std::wstring(c) == L"ServerComms.Reload")
-				continue; // registered once in Plugin_Init
-			commands.AddRconCommand(c, &OnRcon);
-			commands.AddConsoleCommand(c, &OnConsole);
+			g_worker->Stop();
+			g_worker.reset();
 		}
-		RegisterChatCommands();
-
-		g_world_ready = false;
-		g_tick = 0;
-		g_alive = true;
-		BeginBoot();
-		commands.AddOnTimerCallback(L"ServerComms_Tick", &Tick);
-		return true;
+		g_queue.Clear();
+		g_players.clear();
 	}
 
 	std::string Reload()
@@ -1474,7 +1489,7 @@ namespace
 		{
 			g_cfg = std::move(next);
 			if (!Start())
-				return "ServerComms: required chat hooks unavailable, plugin did not start";
+				return "ServerComms: startup failed, see ArkApi.log";
 			return "ServerComms: config loaded, plugin started";
 		}
 
@@ -1512,9 +1527,9 @@ extern "C" __declspec(dllexport) void Plugin_Init()
 	g_game_thread.store(GetCurrentThreadId());
 
 	// Registered first and kept even if config.json is broken, so it can be fixed without a restart.
-	auto& commands = ArkApi::GetCommands();
-	commands.AddRconCommand(L"ServerComms.Reload", &OnRcon);
-	commands.AddConsoleCommand(L"ServerComms.Reload", &OnConsole);
+	g_registrations = std::make_unique<Registrations>();
+	g_registrations->reload.push_back(PluginGuards::RconCommand(L"ServerComms.Reload", &OnRcon));
+	g_registrations->reload.push_back(PluginGuards::ConsoleCommand(L"ServerComms.Reload", &OnConsole));
 
 	try
 	{
@@ -1526,42 +1541,13 @@ extern "C" __declspec(dllexport) void Plugin_Init()
 		Log::GetLog()->critical("ServerComms: fix config.json and run ServerComms.Reload");
 		return;
 	}
-	if (!Start())
-		Log::GetLog()->error("ServerComms: required chat hooks unavailable, plugin did not start");
+	Start(); // logs the reason if it fails
 }
 
 extern "C" __declspec(dllexport) void Plugin_Unload()
 {
-	auto& commands = ArkApi::GetCommands();
-	commands.RemoveRconCommand(L"ServerComms.Reload");
-	commands.RemoveConsoleCommand(L"ServerComms.Reload");
-
-	if (!g_alive)
-		return;
-	g_alive = false;
-
-	auto& hooks = ArkApi::GetHooks();
-	hooks.DisableHook(kHookSend, &Hook_AShooterPlayerController_ServerSendChatMessage_Implementation);
-	hooks.DisableHook(kHookClient, &Hook_AShooterPlayerController_ClientChatMessage);
-
-	for (const wchar_t* c : kCommands)
-	{
-		if (std::wstring(c) == L"ServerComms.Reload")
-			continue;
-		commands.RemoveRconCommand(c);
-		commands.RemoveConsoleCommand(c);
-	}
-	UnregisterChatCommands();
-	commands.RemoveOnTimerCallback(L"ServerComms_Tick");
-
-	StopBootHeartbeat();
-	// Stop() runs the jobs still queued (unsent chat) before returning.
-	if (g_worker)
-	{
-		g_worker->Stop();
-		g_worker.reset();
-	}
-	g_queue.Clear();
-	g_players.clear();
+	if (g_alive)
+		StopRunning();
+	g_registrations.reset(); // removes ServerComms.Reload too
 	g_game_thread.store(0);
 }

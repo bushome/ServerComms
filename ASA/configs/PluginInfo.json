@@ -1,7 +1,7 @@
 {
   "FullName": "ServerComms",
   "Description": "Cross-server global chat with Discord relay, chat styling, anti-spam, word filter and mutes",
-  "Version": 1.1,
+  "Version": 1.2,
   "MinApiVersion": 2.11,
   "PreventUnloading": true,
   "Dependencies": []

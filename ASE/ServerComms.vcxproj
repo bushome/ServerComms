@@ -12,7 +12,9 @@
   <ItemGroup>
     <ClInclude Include="src\ChatLogic.h" />
     <ClInclude Include="src\Database.h" />
+    <ClInclude Include="src\MysqlGuards.h" />
     <ClInclude Include="src\PermissionsApi.h" />
+    <ClInclude Include="src\PluginGuards.h" />
     <ClInclude Include="src\Schema.h" />
   </ItemGroup>
   <ItemGroup>
