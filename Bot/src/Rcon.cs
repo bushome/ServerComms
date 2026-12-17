@@ -35,7 +35,13 @@ public sealed class Rcon(Database db, BotOptions options, ILogger<Rcon> logger)
         await using var reader = await command.ExecuteReaderAsync(ct);
         while (await reader.ReadAsync(ct))
         {
-            var info = new ServerInfo(reader.GetString(0), reader.GetString(1) is { Length: > 0 } n ? n : reader.GetString(0),
+            // Rows without a key cannot be routed to an RCON server.
+            var key = reader.GetString(0);
+            if (string.IsNullOrWhiteSpace(key))
+                continue;
+
+            var name = reader.GetString(1);
+            var info = new ServerInfo(key, string.IsNullOrWhiteSpace(name) ? key : name,
                 reader.GetString(2), reader.GetInt32(3), reader.GetInt64(4));
             // A map still loading its world doesn't answer RCON reliably yet: not "online".
             list.Add((info, now - info.LastHeartbeat <= options.Status.OfflineAfterSeconds && reader.GetString(5) != "starting"));

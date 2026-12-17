@@ -605,7 +605,7 @@ namespace
 
 	void Heartbeat()
 	{
-		if (!g_worker)
+		if (!g_worker || !ValidServerKey(g_server_key))
 			return;
 		std::vector<std::pair<std::string, OnlineRow>> online;
 		online.reserve(g_players.size());
@@ -1259,19 +1259,21 @@ namespace
 	std::jthread g_boot_thread;    // stopped and joined in StopBootHeartbeat (also on unload)
 	std::string g_boot_display;    // fixed at boot start: the boot thread never reads g_cfg
 	int g_boot_interval = 15;
+	bool g_waiting_for_key_logged = false;
 
 	void PostBootHeartbeat()
 	{
-		if (!g_worker)
+		if (!g_worker || !ValidServerKey(g_server_key))
 			return;
 		g_worker->Post([](Db& db)
 		{
 			const std::string k = db.Esc(g_server_key);
-			db.Exec("INSERT INTO servers (server_key, display_name, players, rcon_host, rcon_port, started_at, last_heartbeat, state) VALUES ('" +
+			const long long n = db.Exec("INSERT INTO servers (server_key, display_name, players, rcon_host, rcon_port, started_at, last_heartbeat, state) VALUES ('" +
 				k + "','" + db.Esc(g_boot_display) + "',0,'" + db.Esc(g_address.multihome) + "'," + std::to_string(g_address.rcon_port) + "," +
 				std::to_string(g_started_at) + ",UNIX_TIMESTAMP(),'starting') ON DUPLICATE KEY UPDATE display_name=VALUES(display_name), " +
 				"players=0, rcon_host=VALUES(rcon_host), rcon_port=VALUES(rcon_port), started_at=VALUES(started_at), " +
 				"last_heartbeat=VALUES(last_heartbeat), state='starting'");
+			if (n < 0) return; // no roster changes until registration succeeds
 			db.Exec("DELETE FROM players_online WHERE server_key='" + k + "'");
 		});
 	}
@@ -1309,10 +1311,10 @@ namespace
 	void BeginBoot()
 	{
 		ResolveAddress();
-		const std::string key = !g_cfg.server_key.empty() ? g_cfg.server_key : g_address.server_key;
-		if (key.empty())
+		g_waiting_for_key_logged = false;
+		g_server_key = ResolveServerKey(g_cfg.server_key, g_address.server_key);
+		if (g_server_key.empty())
 			return;   // key comes from the map name once the world exists
-		g_server_key = key;
 		g_started_at = Now();
 		g_boot_display = DisplayName();
 		g_boot_interval = g_cfg.chat.heartbeat_seconds;
@@ -1320,13 +1322,22 @@ namespace
 		StartBootHeartbeat();
 	}
 
-	void OnWorldReady()
+	bool OnWorldReady()
 	{
 		StopBootHeartbeat();
 		if (g_server_key.empty())
 		{
-			ResolveAddress();
-			g_server_key = MapName();
+			g_server_key = ResolveServerKey(g_cfg.server_key, g_address.server_key, MapName());
+			if (g_server_key.empty())
+			{
+				if (!g_waiting_for_key_logged)
+				{
+					g_waiting_for_key_logged = true;
+					Log::GetLog()->warn("ServerComms: waiting for a non-blank ServerKey or map name before starting database work");
+				}
+				return false; // retry on the next game-thread tick
+			}
+			ResolveAddress(); // refresh the RCON address once the map identity is available
 			g_started_at = Now();
 		}
 		ValidateIcons(g_cfg.chat);
@@ -1334,6 +1345,7 @@ namespace
 			g_address.multihome.empty() ? "127.0.0.1" : g_address.multihome, g_address.rcon_port);
 		StartWorker();
 		InitCursor();
+		return true;
 	}
 
 	long long g_last_slow_log = 0;
@@ -1364,8 +1376,9 @@ namespace
 		{
 			if (ArkApi::GetApiUtils().GetStatus() != ArkApi::ServerStatus::Ready || !ArkApi::GetApiUtils().GetWorld())
 				return;
+			if (!OnWorldReady())
+				return;
 			g_world_ready = true;
-			OnWorldReady();
 		}
 
 		++g_tick;

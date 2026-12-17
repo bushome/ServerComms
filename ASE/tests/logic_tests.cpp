@@ -421,6 +421,22 @@ static void TestCommandLine()
 	CHECK(a.multihome.empty() && a.rcon_port == 0);
 }
 
+static void TestServerKey()
+{
+	CHECK(!ValidServerKey(""));
+	CHECK(!ValidServerKey(" \t\r\n"));
+	CHECK(!ValidServerKey("\xc2\xa0")); // Unicode no-break space
+	CHECK(!ValidServerKey(std::string("Island\0", 7)));
+	CHECK(ValidServerKey("Island"));
+	CHECK(ResolveServerKey("Configured", "Launch", "Map") == "Configured");
+	CHECK(ResolveServerKey(" ", "Launch", "Map") == "Launch");
+	CHECK(ResolveServerKey("", "\t", "Map") == "Map");
+	CHECK(ResolveServerKey("", "", "").empty());
+	CHECK(ResolveServerKey("", "", "  ").empty());
+	CHECK(ResolveServerKey("", "", "Map") == "Map"); // next tick can resolve the key
+	CHECK(ResolveServerKey("My Map", "", "") == "My Map");
+}
+
 static void TestIni()
 {
 	const std::string ini = "[SessionSettings]\r\nSessionName=Fire Fly\r\n\r\n[ServerSettings]\r\nRCONEnabled=True\r\n RCONPort = 27020 \r\n; RCONPort=1\r\n[Other]\r\nRCONPort=9\r\n";
@@ -504,6 +520,7 @@ int main(int argc, char** argv)
 	TestMutes();
 	TestIgnorePicker();
 	TestCommandLine();
+	TestServerKey();
 	TestIni();
 	TestDefaultsAndWarnings();
 

@@ -1106,6 +1106,21 @@ namespace ServerComms
 	// Server command line (MultiHome / RCON port, published for the bot's RCON fallback)
 	// ------------------------------------------------------------------------------------------
 
+	// Match the bot's blank-key check without changing any valid configured identity.
+	inline bool ValidServerKey(const std::string& key)
+	{
+		if (key.find('\0') != std::string::npos) return false;
+		const auto wide = Utf8ToWide(key);
+		return wide.find_first_not_of(L" \t\n\r\v\f\u0085\u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000") != std::wstring::npos;
+	}
+
+	inline std::string ResolveServerKey(const std::string& configured, const std::string& launch, const std::string& map = {})
+	{
+		if (ValidServerKey(configured)) return configured;
+		if (ValidServerKey(launch)) return launch;
+		return ValidServerKey(map) ? map : std::string();
+	}
+
 	struct ServerAddress
 	{
 		std::string multihome;

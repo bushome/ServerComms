@@ -85,11 +85,25 @@ namespace ServerComms
 
 		std::string Esc(const std::string& in)
 		{
-			if (!conn_ && !Connect())
+			// An escape failure must poison this job: a reconnect during SQL construction
+			// must never turn a failed field (e.g. server_key) into a real empty value.
+			if (escape_failed_)
 				return {};
+			if (!conn_ && !Connect())
+			{
+				escape_failed_ = true;
+				return {};
+			}
 			std::string out(in.size() * 2 + 1, '\0');
 			const unsigned long n = mysql_real_escape_string(conn_.get(), out.data(), in.c_str(),
 				static_cast<unsigned long>(in.size()));
+			if (n >= out.size())
+			{
+				last_error_ = "mysql_real_escape_string failed";
+				escape_failed_ = true;
+				Close(); // do not reuse a connection with a failed escape or open transaction
+				return {};
+			}
 			out.resize(n);
 			return out;
 		}
@@ -140,9 +154,15 @@ namespace ServerComms
 		}
 
 	private:
+		friend class DbWorker;
+		bool escape_failed_ = false;
+		void BeginJob() noexcept { escape_failed_ = false; }
+
 		// Runs a statement, reconnecting once if the server went away.
 		bool Run(const std::string& sql)
 		{
+			if (escape_failed_)
+				return false; // return the normal Exec/Query failure result; caller can retry
 			for (int attempt = 0; attempt < 2; ++attempt)
 			{
 				if (!conn_ && !Connect())
@@ -228,6 +248,7 @@ namespace ServerComms
 				}
 				try
 				{
+					db_.BeginJob();
 					job(db_);
 				}
 				catch (...)
