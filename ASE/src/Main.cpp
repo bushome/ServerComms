@@ -104,6 +104,7 @@ namespace
 	std::atomic<bool> g_heartbeat_busy{ false };
 	std::atomic<bool> g_boot_busy{ false };
 	std::atomic<bool> g_db_ok{ true };
+	std::atomic<bool> g_schema_failed{ false }; // creating the tables failed, already logged
 	std::atomic<bool> g_roster_full{ true }; // next heartbeat rewrites this map's online list in full
 
 	std::mutex g_outbox_mutex;
@@ -540,9 +541,11 @@ namespace
 			for (const char* sql : kSchema)
 				if (db.Exec(sql) < 0)
 				{
-					Log::GetLog()->error("ServerComms: creating tables failed: {}", db.LastError());
+					if (!g_schema_failed.exchange(true)) // once per outage, not for every retry
+						Log::GetLog()->error("ServerComms: creating tables failed: {}", db.LastError());
 					return;
 				}
+			g_schema_failed = false;
 		});
 	}
 
