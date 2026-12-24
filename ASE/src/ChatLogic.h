@@ -23,6 +23,7 @@
 #include <set>
 #include <string>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "json.hpp"
@@ -1049,6 +1050,68 @@ namespace ServerComms
 	};
 
 	inline bool IsActive(const Mute& m, long long now) { return m.until == 0 || m.until > now; }
+
+	// Mutes and unmutes the database has not confirmed yet. They are tried again at every heartbeat and count over what
+	// a heartbeat reads from the database meanwhile.
+	class UnsavedMutes
+	{
+	public:
+		struct Write
+		{
+			std::string key;
+			std::optional<Mute> mute; // empty: remove it
+			unsigned long long number = 0;
+		};
+
+		// The newest one per player counts.
+		void Add(const std::string& key, std::optional<Mute> mute) { entries_[key] = Entry{ std::move(mute), ++last_number_, false }; }
+
+		// Everything to write now. Each is handed out once until Done.
+		std::vector<Write> Take()
+		{
+			std::vector<Write> out;
+			for (auto& [key, entry] : entries_)
+			{
+				if (std::exchange(entry.sending, true))
+					continue;
+				out.push_back({ key, entry.mute, entry.number });
+			}
+			return out;
+		}
+
+		// finished: saved, or refused for good. Otherwise the next Take hands it out again.
+		void Done(const Write& write, bool finished)
+		{
+			const auto entry = entries_.find(write.key);
+			if (entry == entries_.end() || entry->second.number != write.number)
+				return; // changed again since
+			if (finished)
+				entries_.erase(entry);
+			else
+				entry->second.sending = false;
+		}
+
+		void ApplyTo(std::unordered_map<std::string, Mute>& mutes) const
+		{
+			for (const auto& [key, entry] : entries_)
+			{
+				if (entry.mute)
+					mutes[key] = *entry.mute;
+				else
+					mutes.erase(key);
+			}
+		}
+
+	private:
+		struct Entry
+		{
+			std::optional<Mute> mute;
+			unsigned long long number = 0;
+			bool sending = false;
+		};
+		std::unordered_map<std::string, Entry> entries_;
+		unsigned long long last_number_ = 0;
+	};
 
 	inline std::string MuteNotice(const Settings& s, const Mute& m, long long now)
 	{

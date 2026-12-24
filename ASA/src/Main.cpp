@@ -110,6 +110,7 @@ namespace
 
 	std::unordered_map<std::string, PlayerInfo> g_players;     // game thread, keyed by EOS ID (lower-case)
 	std::unordered_map<std::string, Mute> g_mutes;             // game thread
+	UnsavedMutes g_unsaved_mutes;                              // game thread
 	SpamTracker g_spam;
 	RecentSpeakers g_recent(5);
 	std::vector<float> g_fps_samples;
@@ -629,10 +630,40 @@ namespace
 		bool operator==(const OnlineRow&) const = default;
 	};
 
+	// Writes the mutes and unmutes the database does not have yet; what fails is tried again at the next heartbeat.
+	void WriteMutes()
+	{
+		if (!g_worker)
+			return;
+		for (const UnsavedMutes::Write& write : g_unsaved_mutes.Take())
+		{
+			g_worker->Post([write](Db& db)
+			{
+				const std::string key = db.Esc(write.key);
+				bool saved = false;
+				if (!write.mute)
+					saved = db.Exec("DELETE FROM mutes WHERE player_key='" + key + "'") >= 0;
+				else
+					saved = db.Exec("INSERT INTO mutes (player_key, reason, until, muted_by, created_at) VALUES ('" + key + "','" +
+						db.Esc(write.mute->reason) + "'," + (write.mute->until == 0 ? std::string("NULL") : std::to_string(write.mute->until)) +
+						",'" + db.Esc(write.mute->muted_by) + "',UNIX_TIMESTAMP()) ON DUPLICATE KEY UPDATE reason=VALUES(reason), " +
+						"until=VALUES(until), muted_by=VALUES(muted_by), created_at=VALUES(created_at)") >= 0;
+				const bool refused = !saved && db.RowRefused();
+				if (refused)
+					Log::GetLog()->error("ServerComms: the database refused the mute of {}: {}", write.key, db.LastError());
+				else if (!saved)
+					Log::GetLog()->warn("ServerComms: the {} of {} is not saved yet, trying again: {}", write.mute ? "mute" : "unmute", write.key,
+						db.LastError());
+				g_queue.Post([write, finished = saved || refused] { g_unsaved_mutes.Done(write, finished); });
+			});
+		}
+	}
+
 	void Heartbeat()
 	{
 		if (!g_worker || !ValidServerKey(g_server_key) || g_heartbeat_busy)
 			return;
+		WriteMutes();
 		std::vector<std::pair<std::string, OnlineRow>> online;
 		online.reserve(g_players.size());
 		for (auto& [key, p] : g_players)
@@ -716,7 +747,11 @@ namespace
 				std::unordered_map<std::string, Mute> mutes;
 				for (const auto& r : *rows)
 					mutes[Opt(r, 0)] = Mute{ Opt(r, 1), OptI(r, 2), Opt(r, 3) };
-				g_queue.Post([mutes = std::move(mutes)]() mutable { g_mutes = std::move(mutes); });
+				g_queue.Post([mutes = std::move(mutes)]() mutable
+				{
+					g_unsaved_mutes.ApplyTo(mutes);
+					g_mutes = std::move(mutes);
+				});
 			}
 		});
 	}
@@ -724,21 +759,15 @@ namespace
 	void SaveMute(const std::string& key, const Mute& m)
 	{
 		g_mutes[key] = m;
-		if (!g_worker)
-			return;
-		g_worker->Post([key, m](Db& db)
-		{
-			db.Exec("INSERT INTO mutes (player_key, reason, until, muted_by, created_at) VALUES ('" + db.Esc(key) + "','" + db.Esc(m.reason) + "'," +
-				(m.until == 0 ? std::string("NULL") : std::to_string(m.until)) + ",'" + db.Esc(m.muted_by) + "',UNIX_TIMESTAMP()) " +
-				"ON DUPLICATE KEY UPDATE reason=VALUES(reason), until=VALUES(until), muted_by=VALUES(muted_by), created_at=VALUES(created_at)");
-		});
+		g_unsaved_mutes.Add(key, m);
+		WriteMutes();
 	}
 
 	void DeleteMute(const std::string& key)
 	{
 		g_mutes.erase(key);
-		if (g_worker)
-			g_worker->Post([key](Db& db) { db.Exec("DELETE FROM mutes WHERE player_key='" + db.Esc(key) + "'"); });
+		g_unsaved_mutes.Add(key, std::nullopt);
+		WriteMutes();
 	}
 
 	void SavePrefs(const std::string& key, const std::set<std::string>& hidden)
@@ -903,6 +932,11 @@ void Hook_AShooterPlayerController_ServerSendChatMessage_Implementation(AShooter
 			restyle.reset();
 			Log::GetLog()->error("ServerComms: chat preparation failed: {}", error.what());
 		}
+		catch (...)
+		{
+			restyle.reset();
+			Log::GetLog()->error("ServerComms: chat preparation failed: {}", "unknown exception");
+		}
 	}
 	const RestyleScope scope(restyle ? &*restyle : nullptr);
 	AShooterPlayerController_ServerSendChatMessage_Implementation_original(pc, message, mode, platform);
@@ -980,31 +1014,40 @@ namespace
 			return;
 		Tell(pc, g_cfg.chat.messages.link_checking);
 		const PlayerInfo info = *p;
-		g_worker->Post([key, code, info](Db& db)
+		g_worker->Post([key, code, info, texts = g_cfg.chat.messages](Db& db)
 		{
 			std::string reply;
 			auto r = db.Query("SELECT discord_id FROM link_codes WHERE code='" + db.Esc(code) + "' AND expires_at > UNIX_TIMESTAMP()");
 			if (!r)
 				reply = "Linking is unavailable right now, try again shortly.";
 			else if (r->empty())
-				reply = g_cfg.chat.messages.link_invalid;
+				reply = texts.link_invalid;
 			else
 			{
 				const std::string discord = Opt(r->front(), 0);
 				auto existing = db.Query("SELECT discord_id FROM links WHERE player_key='" + db.Esc(key) + "'");
 				if (existing && !existing->empty() && Opt(existing->front(), 0) == discord)
-					reply = g_cfg.chat.messages.link_already;
+					reply = texts.link_already;
 				else
 				{
-					db.Exec("START TRANSACTION");
-					db.Exec("DELETE FROM links WHERE player_key='" + db.Esc(key) + "' OR discord_id=" + discord);
-					const long long n = db.Exec("INSERT INTO links (discord_id, player_key, player_id, tribe_id, steam_name, linked_at, last_seen) VALUES (" +
-						discord + ",'" + db.Esc(key) + "'," + std::to_string(info.player_id) + "," + std::to_string(info.tribe_id) + ",'" +
-						db.Esc(info.steam_name) + "',UNIX_TIMESTAMP(),UNIX_TIMESTAMP())");
-					db.Exec("DELETE FROM link_codes WHERE code='" + db.Esc(code) + "'");
-					db.Exec(n < 0 ? "ROLLBACK" : "COMMIT");
-					reply = n < 0 ? "Linking failed, try again shortly." : g_cfg.chat.messages.link_success;
-					if (n >= 0)
+					const std::string safe_key = db.Esc(key);
+					bool linked = db.Transaction({
+						"DELETE FROM links WHERE player_key='" + safe_key + "' OR discord_id=" + discord,
+						"INSERT INTO links (discord_id, player_key, player_id, tribe_id, steam_name, linked_at, last_seen) VALUES (" +
+							discord + ",'" + db.Esc(key) + "'," + std::to_string(info.player_id) + "," + std::to_string(info.tribe_id) + ",'" +
+							db.Esc(info.steam_name) + "',UNIX_TIMESTAMP(),UNIX_TIMESTAMP())",
+						"DELETE FROM link_codes WHERE code='" + db.Esc(code) + "'" });
+					if (!linked)
+					{
+						// The reply may only have got lost: the table tells.
+						const std::string error = db.LastError();
+						const auto now = db.Query("SELECT discord_id FROM links WHERE player_key='" + safe_key + "'");
+						linked = now && !now->empty() && Opt(now->front(), 0) == discord;
+						if (!linked)
+							Log::GetLog()->warn("ServerComms: linking {} failed: {}", key, error);
+					}
+					reply = linked ? texts.link_success : "Linking failed, try again shortly.";
+					if (linked)
 						Log::GetLog()->info("ServerComms: {} linked to Discord {}", key, discord);
 				}
 			}

@@ -175,8 +175,27 @@ namespace ServerComms
 			return rows;
 		}
 
+		// Runs the statements as one transaction. A connection lost on the way ends it: the rest is never sent over a new
+		// connection, where it would run on its own. False when it was not confirmed; if the reply to the last step got
+		// lost it can still have been saved.
+		bool Transaction(const std::vector<std::string>& statements)
+		{
+			if (!Run("START TRANSACTION"))
+				return false;
+			in_transaction_ = true;
+			bool ok = true;
+			for (const std::string& sql : statements)
+				ok = ok && Exec(sql) >= 0;
+			ok = ok && Run("COMMIT");
+			in_transaction_ = false;
+			if (!ok && conn_ && mysql_real_query(conn_.get(), "ROLLBACK", 8) != 0)
+				Close(); // the server undoes it when the connection ends
+			return ok;
+		}
+
 	private:
 		friend class DbWorker;
+		bool in_transaction_ = false;
 		bool escape_failed_ = false;
 		void BeginJob() noexcept { escape_failed_ = false; }
 
@@ -206,6 +225,8 @@ namespace ServerComms
 						unreachable_ = true; // stopping: don't wait for it again
 						return false;
 					}
+					if (in_transaction_)
+						return false;
 					continue;
 				}
 				return false;

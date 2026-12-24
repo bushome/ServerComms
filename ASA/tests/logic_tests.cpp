@@ -516,6 +516,35 @@ static void TestColumnSizes()
 	CHECK(s.warnings.size() == 1);
 }
 
+static void TestUnsavedMutes()
+{
+	UnsavedMutes unsaved;
+	const Mute mute{ "spam", 0, "admin" };
+	std::unordered_map<std::string, Mute> read; // what a heartbeat reads
+
+	unsaved.Add("a", mute);
+	auto writes = unsaved.Take();
+	CHECK(writes.size() == 1 && writes[0].mute);
+	CHECK(unsaved.Take().empty()); // on its way
+	unsaved.ApplyTo(read);
+	CHECK(read.count("a") == 1);   // the database does not have it yet, the mute stays
+
+	unsaved.Done(writes[0], false); // the database was away
+	writes = unsaved.Take();
+	CHECK(writes.size() == 1);
+	unsaved.Add("a", std::nullopt); // unmuted before the answer came
+	unsaved.Done(writes[0], true);  // the answer to the older one changes nothing
+	unsaved.ApplyTo(read);
+	CHECK(read.empty());
+	writes = unsaved.Take();
+	CHECK(writes.size() == 1 && !writes[0].mute);
+	unsaved.Done(writes[0], true);
+	CHECK(unsaved.Take().empty());
+	read["a"] = mute; // muted on another map later
+	unsaved.ApplyTo(read);
+	CHECK(read.count("a") == 1);
+}
+
 int main(int argc, char** argv)
 {
 	TestUtf8();
@@ -531,6 +560,7 @@ int main(int argc, char** argv)
 	TestWordFilter();
 	TestSpam();
 	TestMutes();
+	TestUnsavedMutes();
 	TestIgnorePicker();
 	TestCommandLine();
 	TestServerKey();
