@@ -267,7 +267,7 @@ public sealed class Commander(
 
         foreach (var o in results)
         {
-            var text = o.Result.Ok ? (o.Result.NoOutput ? "(sent, no output)" : o.Result.Text) : "FAILED: " + o.Result.Error;
+            var text = o.Result.Ok ? (o.Result.NoOutput ? "(sent, no output)" : o.Result.Text) : (o.Result.Unconfirmed ? "UNCONFIRMED: " : "FAILED: ") + o.Result.Error;
             try
             {
                 await db.ExecuteAsync("INSERT INTO rcon_log (at, discord_id, server_key, command, result) VALUES (UNIX_TIMESTAMP(), @u, @s, @c, @r)",
@@ -275,7 +275,7 @@ public sealed class Commander(
             }
             catch (Exception e) { logger.LogWarning("rcon_log write failed: {Error}", e.Message); }
         }
-        var summary = string.Join(", ", results.Select(o => $"{o.Name} {(o.Result.Ok ? "ok" : "failed")}"));
+        var summary = string.Join(", ", results.Select(o => $"{o.Name} {(o.Result.Ok ? "ok" : o.Result.Unconfirmed ? "sent, no reply" : "failed")}"));
         logger.LogInformation("RCON by {User}: {Command} -> {Summary}", user.Username, command, summary);
         if (options.AdminLogChannelId != 0 && discord.Client.GetChannel(options.AdminLogChannelId) is IMessageChannel log)
         {
@@ -360,6 +360,7 @@ public sealed class Commander(
 
     private static string ResultText(Outcome o, int max)
     {
+        if (o.Result.Unconfirmed) return $"⚠️ {o.Result.Error}. It has probably run; check before running it again.";
         if (!o.Result.Ok) return "❌ " + (o.Result.Error ?? "failed");
         if (o.Result.NoOutput) return "✅ Sent (no output from the game)";
         var text = o.Result.Text.Replace("```", "'''");
@@ -421,7 +422,7 @@ public sealed class Commander(
         foreach (var o in results)
         {
             sb.AppendLine("=== " + o.Name + " ===");
-            sb.AppendLine(o.Result.Ok ? (o.Result.NoOutput ? "(sent, no output)" : o.Result.Text) : "FAILED: " + o.Result.Error);
+            sb.AppendLine(o.Result.Ok ? (o.Result.NoOutput ? "(sent, no output)" : o.Result.Text) : (o.Result.Unconfirmed ? "UNCONFIRMED: " : "FAILED: ") + o.Result.Error);
             sb.AppendLine();
         }
         return Encoding.UTF8.GetBytes(sb.ToString());

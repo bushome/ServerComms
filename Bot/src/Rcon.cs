@@ -14,9 +14,13 @@ namespace ServerComms.Bot;
 //
 // A reply that is empty or ARK's "Server received, But no response!!" means the command was accepted
 // (many native commands work that way); only connection, auth or timeout problems are failures.
+//
+// Another address or map is only tried while the command has not gone out. Once it has, the game may
+// have run it even if no reply arrives, and sending it again could run it twice.
 public sealed class Rcon(Database db, BotOptions options, ILogger<Rcon> logger)
 {
-    public sealed record Result(bool Ok, string Text, bool NoOutput, string? Error, string ServerKey);
+    /// <summary>Unconfirmed: the command was sent but no reply arrived, so it has probably run.</summary>
+    public sealed record Result(bool Ok, string Text, bool NoOutput, string? Error, string ServerKey, bool Unconfirmed = false);
 
     public sealed record ServerInfo(string Key, string Name, string RconHost, int RconPort, long LastHeartbeat);
 
@@ -85,9 +89,15 @@ public sealed class Rcon(Database db, BotOptions options, ILogger<Rcon> logger)
             {
                 return new Result(false, "", false, "RCON password rejected", serverKey);
             }
+            catch (RconNoReplyException e)
+            {
+                _workingHost[serverKey] = host;
+                logger.LogWarning("RCON {Server} via {Host}:{Port}: command sent, but no reply: {Error}", serverKey, host, port, e.Message);
+                return new Result(false, "", false, $"sent, but no reply: {e.Message}", serverKey, Unconfirmed: true);
+            }
             catch (Exception e) when (!ct.IsCancellationRequested)
             {
-                lastError = e is OperationCanceledException ? "no response (timeout)" : e.Message;
+                lastError = Reason(e);
                 logger.LogDebug("RCON {Server} via {Host}:{Port} failed: {Error}", serverKey, host, port, lastError);
             }
         }
@@ -105,7 +115,7 @@ public sealed class Rcon(Database db, BotOptions options, ILogger<Rcon> logger)
         foreach (var key in online)
         {
             last = await SendAsync(key, command, ct);
-            if (last.Ok)
+            if (last.Ok || last.Unconfirmed)
                 return last;
         }
         return last!;
@@ -114,6 +124,16 @@ public sealed class Rcon(Database db, BotOptions options, ILogger<Rcon> logger)
     // ---------------------------------------------------------------------------------------------
 
     private sealed class RconAuthException : Exception;
+
+    // Anything that goes wrong once the command is on its way.
+    private sealed class RconNoReplyException(string reason) : Exception(reason);
+
+    private static string Reason(Exception e) => e switch
+    {
+        OperationCanceledException => "no response (timeout)",
+        EndOfStreamException => "the server closed the connection",
+        _ => e.Message,
+    };
 
     private async Task<string> ExecuteAsync(string host, int port, string password, string command, CancellationToken ct)
     {
@@ -131,11 +151,18 @@ public sealed class Rcon(Database db, BotOptions options, ILogger<Rcon> logger)
             if (type == 2) break;                                           // SERVERDATA_AUTH_RESPONSE
         }
 
-        await WriteAsync(stream, 2, 2, command, timeout.Token);            // SERVERDATA_EXECCOMMAND
-        while (true)
+        try
         {
-            var (id, _, body) = await ReadAsync(stream, timeout.Token);
-            if (id == 2) return body;
+            await WriteAsync(stream, 2, 2, command, timeout.Token);        // SERVERDATA_EXECCOMMAND
+            while (true)
+            {
+                var (id, _, body) = await ReadAsync(stream, timeout.Token);
+                if (id == 2) return body;
+            }
+        }
+        catch (Exception e) when (!ct.IsCancellationRequested)
+        {
+            throw new RconNoReplyException(Reason(e));
         }
     }
 

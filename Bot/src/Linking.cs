@@ -11,7 +11,7 @@ namespace ServerComms.Bot;
 //  2. In game the player types /linkDiscord <code>; the plugin checks the code and writes the links
 //     row (one Discord account per player, one player per Discord account).
 //  3. The bot notices new links rows, gives the verified roles and renames the member to their
-//     character ("Name [Tribe]").
+//     character ("Name [Tribe]"). If Discord has a problem at that moment, it tries again for a while.
 //
 // Unlink (with confirmation) removes the row and the roles. Leaving the Discord server unlinks.
 // Links unseen in game for AutoUnlinkDays are removed, except for members of KeepGroups.
@@ -30,6 +30,11 @@ public sealed class Linking : BackgroundService, IInteractionModule
     private readonly ILogger<Linking> _logger;
     private readonly HashSet<(ulong, long)> _handled = [];
     private bool _startupDone;
+
+    // New links whose roles or nickname couldn't be set yet.
+    private const int MaxLinkAttempts = 10;
+    private sealed record RetryLink(string Key, string? Name, string? Tribe, int Attempts, DateTime NextAt);
+    private readonly Dictionary<ulong, RetryLink> _retry = [];
 
     public Linking(BotOptions options, Database db, BotState state, Lookups lookups, DatabaseStartup dbStartup,
         DiscordConnection discord, ILogger<Linking> logger)
@@ -170,26 +175,35 @@ public sealed class Linking : BackgroundService, IInteractionModule
         return true;
     }
 
-    private async Task OnLinkedAsync(ulong discordId, string playerKey, string? name, string? tribe)
+    // Gives the roles and the nickname; returns null, or why it should be tried again. What Discord
+    // refuses outright (missing permission) is only logged: trying again wouldn't help.
+    private async Task<string?> OnLinkedAsync(ulong discordId, string playerKey, string? name, string? tribe)
     {
         var guild = _discord.Guild;
         if (guild is null)
-            return;
-        // The member cache may still be downloading right after a (re)connect: ask Discord directly.
-        IGuildUser? member = guild.GetUser(discordId);
-        member ??= await ((IGuild)guild).GetUserAsync(discordId, CacheMode.AllowDownload);
+            return "not connected to Discord";
+        IGuildUser? member;
+        try
+        {
+            // The member cache may still be downloading right after a (re)connect: ask Discord directly.
+            member = guild.GetUser(discordId);
+            member ??= await ((IGuild)guild).GetUserAsync(discordId, CacheMode.AllowDownload);
+        }
+        catch (Exception e) { return e.Message; }
         if (member is null)
         {
             _logger.LogInformation("Linked {Key} to Discord {Id} (member not in the server)", playerKey, discordId);
-            return;
+            return null;
         }
-        _logger.LogInformation("Linked {Key} ({Name}) to {Member}", playerKey, name ?? "?", member.Username);
 
+        string? problem = null;
         var missing = _link.VerifiedRoleIds.Where(id => !member.RoleIds.Contains(id)).ToList();
         if (missing.Count > 0)
         {
             try { await member.AddRolesAsync(missing); }
-            catch (Exception e) { _logger.LogWarning("Couldn't give roles to {Member}: {Error} (is the bot's role above them?)", member.Username, e.Message); }
+            catch (Exception e) when (IsRefused(e))
+            { _logger.LogWarning("Couldn't give roles to {Member}: {Error} (is the bot's role above them?)", member.Username, e.Message); }
+            catch (Exception e) { problem = "roles: " + e.Message; }
         }
 
         if (_link.RenameMembers && name is { Length: > 0 } && member.Id != guild.OwnerId)
@@ -198,8 +212,49 @@ public sealed class Linking : BackgroundService, IInteractionModule
             if (nickname != member.Nickname)
             {
                 try { await member.ModifyAsync(p => p.Nickname = nickname); }
-                catch (Exception e) { _logger.LogWarning("Couldn't rename {Member}: {Error}", member.Username, e.Message); }
+                catch (Exception e) when (IsRefused(e))
+                { _logger.LogWarning("Couldn't rename {Member}: {Error}", member.Username, e.Message); }
+                catch (Exception e) { problem ??= "nickname: " + e.Message; }
             }
+        }
+        if (problem is null)
+            _logger.LogInformation("Linked {Key} ({Name}) to {Member}", playerKey, name ?? "?", member.Username);
+        return problem;
+    }
+
+    // Discord answered and said no (4xx), as opposed to an outage, a timeout or a rate limit.
+    private static bool IsRefused(Exception e) =>
+        e is Discord.Net.HttpException http && (int)http.HttpCode is >= 400 and < 500 and not 408 and not 429;
+
+    private async Task FinishLinkAsync(ulong discordId, RetryLink link)
+    {
+        var problem = await OnLinkedAsync(discordId, link.Key, link.Name, link.Tribe);
+        var attempts = link.Attempts + 1;
+        if (problem is null)
+            _retry.Remove(discordId);
+        else if (attempts >= MaxLinkAttempts)
+        {
+            _retry.Remove(discordId);
+            _logger.LogWarning("Link of {Key} to Discord {Id} is not finished after {Count} attempts ({Error}); unlink and link again to retry",
+                link.Key, discordId, attempts, problem);
+        }
+        else
+        {
+            if (attempts == 1)
+                _logger.LogWarning("Link of {Key} to Discord {Id} not finished: {Error}. Retrying.", link.Key, discordId, problem);
+            _retry[discordId] = link with { Attempts = attempts, NextAt = DateTime.UtcNow.AddMinutes(1) };
+        }
+    }
+
+    private async Task RetryLinksAsync(CancellationToken ct)
+    {
+        foreach (var (discordId, link) in _retry.Where(r => r.Value.NextAt <= DateTime.UtcNow).ToList())
+        {
+            // Unlinked or linked to someone else meanwhile: nothing left to do for this one.
+            if (await _db.ScalarAsync<string>("SELECT player_key FROM links WHERE discord_id = @d", ct, ("@d", discordId)) != link.Key)
+                _retry.Remove(discordId);
+            else
+                await FinishLinkAsync(discordId, link);
         }
     }
 
@@ -241,6 +296,7 @@ public sealed class Linking : BackgroundService, IInteractionModule
             try
             {
                 await ProcessNewLinksAsync(ct);
+                await RetryLinksAsync(ct);
                 if (DateTime.UtcNow >= nextPurge)
                 {
                     await AutoUnlinkAsync(ct);
@@ -297,7 +353,7 @@ public sealed class Linking : BackgroundService, IInteractionModule
         {
             if (!_handled.Add((link.DiscordId, link.LinkedAt)))
                 continue;
-            await OnLinkedAsync(link.DiscordId, link.Key, link.Name, link.Tribe);
+            await FinishLinkAsync(link.DiscordId, new RetryLink(link.Key, link.Name, link.Tribe, 0, DateTime.UtcNow));
         }
         if (found.Count > 0)
         {

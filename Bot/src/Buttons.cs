@@ -8,6 +8,9 @@ namespace ServerComms.Bot;
 // Actions: link / unlink (Linking), ids (from the link), points (ArkShop), tokens (TokenBank),
 // location (online map, else PlayerLogin's last map), rcon (a command on "any" online map, the
 // "player"'s map, or a named map). Checks run in this order: roles, linked, online, cooldowns.
+//
+// A cooldown is claimed before the action runs, so a second click can't slip in while the first is still
+// waiting for its reply. It is given back if the action didn't happen.
 public sealed class Buttons(
     BotOptions options, IConfiguration configuration, Database db, Lookups lookups, Rcon rcon,
     Linking linking, ILogger<Buttons> logger) : IInteractionModule
@@ -47,7 +50,28 @@ public sealed class Buttons(
         return true;
     }
 
+    // Cooldowns claimed for one click. Used: the action happened (or may have), so they stay.
+    private sealed class Claims
+    {
+        public List<(ulong DiscordId, string Button, long Until)> Items { get; } = [];
+        public bool Used { get; set; }
+    }
+
     private async Task<string?> RunAsync(SocketMessageComponent component, string id, ButtonConfig button, CancellationToken ct)
+    {
+        var claims = new Claims();
+        try
+        {
+            return await RunAsync(component, id, button, claims, ct);
+        }
+        finally
+        {
+            if (!claims.Used)
+                await ReleaseAsync(claims);
+        }
+    }
+
+    private async Task<string?> RunAsync(SocketMessageComponent component, string id, ButtonConfig button, Claims claims, CancellationToken ct)
     {
         var user = component.User;
         var action = button.Action.ToLowerInvariant();
@@ -73,7 +97,7 @@ public sealed class Buttons(
             return "You need to be online in game for this.";
 
         // Per-member cooldown.
-        if (button.CooldownMinutes > 0 && await CooldownLeftAsync(user.Id, id, ct) is { } left)
+        if (button.CooldownMinutes > 0 && await ClaimCooldownAsync(claims, user.Id, id, button.CooldownMinutes, ct) is { } left)
             return $"You can use this again in {Duration(left)}.";
 
         var values = new Dictionary<string, string>
@@ -143,14 +167,18 @@ public sealed class Buttons(
                     target = button.Target.Equals("any", StringComparison.OrdinalIgnoreCase) ? "" : button.Target;
 
                 var sharedKey = target.Length > 0 ? $"{id}@{target}" : id;
-                if (button.SharedCooldownMinutes > 0 && await CooldownLeftAsync(0, sharedKey, ct) is { } sharedLeft)
+                if (button.SharedCooldownMinutes > 0 &&
+                    await ClaimCooldownAsync(claims, 0, sharedKey, button.SharedCooldownMinutes, ct) is { } sharedLeft)
                     return $"That was done recently for everyone{(target.Length > 0 ? $" on {await MapNameAsync(target, ct)}" : "")}; " +
                            $"available again in {Duration(sharedLeft)}.";
 
                 var command = Fill(button.Command, values);
                 var result = target.Length > 0 ? await rcon.SendAsync(target, command, ct) : await rcon.SendAnyAsync(command, ct);
+                claims.Used = result.Ok || result.Unconfirmed;
                 logger.LogInformation("Button {Button} by {User}: {Command} on {Server} -> {Outcome}", id, user.Username, command,
                     result.ServerKey, result.Ok ? (result.NoOutput ? "sent" : "ok") : "failed: " + result.Error);
+                if (result.Unconfirmed)
+                    return "Your request was sent, but the server didn't confirm it. Please check in game before trying again.";
                 if (!result.Ok)
                     return $"The server isn't responding right now ({result.Error}). Please try again shortly.";
 
@@ -160,8 +188,6 @@ public sealed class Buttons(
                 reply = result.NoOutput
                     ? Fill(button.SuccessReply.Length > 0 ? button.SuccessReply : "Done.", values)
                     : Fill(button.Reply.Length > 0 ? button.Reply : "{response}", values);
-                if (button.SharedCooldownMinutes > 0)
-                    await SetCooldownAsync(0, sharedKey, button.SharedCooldownMinutes, ct);
                 break;
             }
 
@@ -169,8 +195,7 @@ public sealed class Buttons(
                 return "This button isn't set up correctly.";
         }
 
-        if (button.CooldownMinutes > 0)
-            await SetCooldownAsync(user.Id, id, button.CooldownMinutes, ct);
+        claims.Used = true;
         return reply;
     }
 
@@ -191,7 +216,9 @@ public sealed class Buttons(
         await using var connection = await db.OpenAsync(ct);
         await using var command = Database.Command(connection,
             "SELECT p.server_key, p.name FROM players_online p JOIN servers s ON s.server_key = p.server_key " +
-            "WHERE p.player_key = @k AND s.last_heartbeat >= @cutoff LIMIT 1", ("@k", playerKey), ("@cutoff", cutoff));
+            "WHERE p.player_key = @k AND s.last_heartbeat >= @cutoff " +
+            // After a transfer the old map can still list the player for a moment: the newest arrival counts.
+            "ORDER BY p.joined_at DESC LIMIT 1", ("@k", playerKey), ("@cutoff", cutoff));
         await using var reader = await command.ExecuteReaderAsync(ct);
         return await reader.ReadAsync(ct) ? new Online(reader.GetString(0), reader.GetString(1)) : null;
     }
@@ -200,19 +227,41 @@ public sealed class Buttons(
         await db.ScalarAsync<string>("SELECT display_name FROM servers WHERE server_key = @k", ct, ("@k", serverKey)) is { Length: > 0 } name
             ? name : serverKey;
 
-    private async Task<long?> CooldownLeftAsync(ulong discordId, string button, CancellationToken ct)
+    /// <summary>Starts a cooldown unless one is running. Null when claimed, else the seconds left.</summary>
+    private async Task<long?> ClaimCooldownAsync(Claims claims, ulong discordId, string button, int minutes, CancellationToken ct)
     {
-        var until = await db.ScalarAsync<long?>("SELECT until FROM button_cooldowns WHERE discord_id = @d AND button = @b",
+        if (button.Length > 64)
+            button = button[..64];
+        var now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+        var until = now + minutes * 60L;
+        // Each statement is atomic, so of two clicks at once only one sees a changed row.
+        var claimed =
+            await db.ExecuteAsync("INSERT IGNORE INTO button_cooldowns (discord_id, button, until) VALUES (@d, @b, @u)",
+                ct, ("@d", discordId), ("@b", button), ("@u", until)) > 0 ||
+            await db.ExecuteAsync("UPDATE button_cooldowns SET until = @u WHERE discord_id = @d AND button = @b AND until <= @now",
+                ct, ("@d", discordId), ("@b", button), ("@u", until), ("@now", now)) > 0;
+        if (claimed)
+        {
+            claims.Items.Add((discordId, button, until));
+            return null;
+        }
+        var running = await db.ScalarAsync<long?>("SELECT until FROM button_cooldowns WHERE discord_id = @d AND button = @b",
             ct, ("@d", discordId), ("@b", button));
-        var left = (until ?? 0) - DateTimeOffset.UtcNow.ToUnixTimeSeconds();
-        return left > 0 ? left : null;
+        return Math.Max(1, (running ?? 0) - now);
     }
 
-    private Task SetCooldownAsync(ulong discordId, string button, int minutes, CancellationToken ct) =>
-        db.ExecuteAsync(
-            "INSERT INTO button_cooldowns (discord_id, button, until) VALUES (@d, @b, UNIX_TIMESTAMP() + @s) " +
-            "ON DUPLICATE KEY UPDATE until = VALUES(until)",
-            ct, ("@d", discordId), ("@b", button.Length > 64 ? button[..64] : button), ("@s", minutes * 60));
+    private async Task ReleaseAsync(Claims claims)
+    {
+        foreach (var (discordId, button, until) in claims.Items)
+        {
+            try
+            {
+                await db.ExecuteAsync("DELETE FROM button_cooldowns WHERE discord_id = @d AND button = @b AND until = @u",
+                    CancellationToken.None, ("@d", discordId), ("@b", button), ("@u", until));
+            }
+            catch (Exception e) { logger.LogWarning("Button {Button}: cooldown not given back: {Error}", button, e.Message); }
+        }
+    }
 
     private static string Fill(string template, Dictionary<string, string> values)
     {
