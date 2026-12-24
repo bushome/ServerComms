@@ -503,6 +503,19 @@ static int ValidateConfig(const char* path, bool shipped)
 	return 0;
 }
 
+static void TestColumnSizes()
+{
+	CHECK(CutUtf8("Steam", kMaxPlatform) == "Steam");
+	CHECK(CutUtf8("PlayStation Network", kMaxPlatform) == "PlayStation Netw");
+	CHECK(CutUtf8("\xC3\xA4\xF0\x9F\x98\x80z", 2) == "\xC3\xA4\xF0\x9F\x98\x80"); // characters, never half of one
+	CHECK(CutUtf8("", 5).empty());
+
+	const std::string tag(80, 'x');
+	const Settings s = ParseSettings(nlohmann::json{ { "StyleRules", { { { "Name", "Long" }, { "DiscordTag", tag } } } } });
+	CHECK(s.styles.size() == 1 && s.styles[0].discord_tag->size() == kMaxDiscordTag);
+	CHECK(s.warnings.size() == 1);
+}
+
 int main(int argc, char** argv)
 {
 	TestUtf8();
@@ -523,6 +536,7 @@ int main(int argc, char** argv)
 	TestServerKey();
 	TestIni();
 	TestDefaultsAndWarnings();
+	TestColumnSizes();
 
 	if (argc > 1 && ValidateConfig(argv[1], argc > 2 && std::string(argv[2]) == "--shipped") != 0) return 1;
 

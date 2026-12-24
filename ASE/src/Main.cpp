@@ -35,6 +35,7 @@
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 #include "ChatLogic.h"
@@ -73,6 +74,7 @@ namespace
 		std::unordered_map<std::string, std::string> ignores; // key -> name
 		long long joined_at = 0;
 		bool prefs_loaded = false;
+		bool prefs_loading = false;
 		std::vector<Speaker> last_pick;   // /ignore or /unignore list shown last
 		bool last_pick_unignore = false;
 		long long last_pick_at = 0;
@@ -98,6 +100,9 @@ namespace
 	std::atomic<bool> g_cursor_ready{ false };
 	std::atomic<bool> g_poll_busy{ false };
 	std::atomic<bool> g_flush_busy{ false };
+	std::atomic<bool> g_start_busy{ false };
+	std::atomic<bool> g_heartbeat_busy{ false };
+	std::atomic<bool> g_boot_busy{ false };
 	std::atomic<bool> g_db_ok{ true };
 	std::atomic<bool> g_roster_full{ true }; // next heartbeat rewrites this map's online list in full
 
@@ -146,6 +151,17 @@ namespace
 	// -----------------------------------------------------------------------------------------
 
 	long long Now() { return static_cast<long long>(std::time(nullptr)); }
+
+	// Clears a "job is queued" flag when the job ends, however it ends. The flags keep jobs from piling up
+	// while the database doesn't answer and each one waits for its timeout.
+	struct BusyScope
+	{
+		std::atomic<bool>& flag;
+		explicit BusyScope(std::atomic<bool>& busy) : flag(busy) {}
+		~BusyScope() { flag = false; }
+		BusyScope(const BusyScope&) = delete;
+		BusyScope& operator=(const BusyScope&) = delete;
+	};
 
 	long long Steady()
 	{
@@ -362,7 +378,8 @@ namespace
 
 	void LoadPrefs(const std::string& key)
 	{
-		if (!g_worker)
+		const auto player = g_players.find(key);
+		if (!g_worker || player == g_players.end() || std::exchange(player->second.prefs_loading, true))
 			return;
 		g_worker->Post([key](Db& db)
 		{
@@ -370,7 +387,14 @@ namespace
 			auto prefs = db.Query("SELECT hidden_tags FROM player_prefs WHERE player_key='" + k + "'");
 			auto ignores = db.Query("SELECT ignored_key, ignored_name FROM ignores WHERE player_key='" + k + "'");
 			if (!prefs || !ignores)
-				return; // retried on the next player scan
+			{
+				g_queue.Post([key]
+				{
+					if (auto it = g_players.find(key); it != g_players.end())
+						it->second.prefs_loading = false; // retried on a later player scan
+				});
+				return;
+			}
 			std::set<std::string> hidden;
 			if (!prefs->empty())
 				hidden = SplitCsv(Opt(prefs->front(), 0));
@@ -385,6 +409,7 @@ namespace
 				it->second.hidden_tags = hidden;
 				it->second.ignores = ign;
 				it->second.prefs_loaded = true;
+				it->second.prefs_loading = false;
 			});
 		});
 	}
@@ -444,14 +469,16 @@ namespace
 			Log::GetLog()->info("ServerComms: database reachable again; chat relay resumed.");
 	}
 
-	// Sends everything in the outbox, in order. On a database error the unsent rows go back to the
-	// front of the outbox (capacity still applies) and are retried from Tick.
+	// Sends everything in the outbox, in order. If the database is away the unsent rows go back to the
+	// front of the outbox (capacity still applies) and are retried from Tick. A row the database refuses
+	// is dropped and logged, so it can't hold up the messages behind it.
 	void FlushOutbox()
 	{
 		if (!g_worker || g_flush_busy.exchange(true))
 			return;
 		g_worker->Post([](Db& db)
 		{
+			const BusyScope busy(g_flush_busy);
 			std::deque<OutRow> rows;
 			{
 				std::lock_guard lock(g_outbox_mutex);
@@ -464,6 +491,12 @@ namespace
 					"INSERT INTO messages (created_at, source, server_key, player_key, name, tribe, platform, discord_tag, style_json, text) VALUES (" +
 					std::to_string(r.created_at) + ",'game','" + db.Esc(g_server_key) + "','" + db.Esc(r.player_key) + "','" + db.Esc(r.name) +
 					"','" + db.Esc(r.tribe) + "','Steam','" + db.Esc(r.discord_tag) + "','" + db.Esc(r.style_json) + "','" + db.Esc(r.text) + "')");
+				if (n < 0 && db.RowRefused())
+				{
+					Log::GetLog()->error("ServerComms: the database refused a chat message from {}, not relayed: {}", r.name, db.LastError());
+					rows.pop_front();
+					continue;
+				}
 				if (n < 0)
 				{
 					ReportDb(false, db, "send");
@@ -477,7 +510,6 @@ namespace
 				ReportDb(true, db, "send");
 				rows.pop_front();
 			}
-			g_flush_busy = false;
 		});
 	}
 
@@ -515,9 +547,12 @@ namespace
 
 	void InitCursor()
 	{
+		if (g_start_busy.exchange(true))
+			return; // the last attempt is still waiting for the database
 		EnsureSchema();
 		g_worker->Post([](Db& db)
 		{
+			const BusyScope busy(g_start_busy);
 			auto r = db.Query("SELECT COALESCE(MAX(id),0) FROM messages");
 			if (!r)
 			{
@@ -577,21 +612,25 @@ namespace
 			return;
 		g_worker->Post([](Db& db)
 		{
-			auto rows = db.Query("SELECT id, source, server_key, player_key, name, tribe, style_json, discord_roles, text FROM messages WHERE id > " +
+			const BusyScope busy(g_poll_busy);
+			auto rows = db.Query("SELECT id, source, server_key, player_key, name, tribe, style_json, discord_roles, text, "
+				"UNIX_TIMESTAMP() - created_at FROM messages WHERE id > " +
 				std::to_string(g_cursor.load()) + " ORDER BY id LIMIT 200");
 			if (!rows)
 			{
 				ReportDb(false, db, "poll");
-				g_poll_busy = false;
 				return;
 			}
 			ReportDb(true, db, "poll");
 			if (!rows->empty())
 			{
 				g_cursor = OptI(rows->back(), 0);
-				g_queue.Post([rows = std::move(*rows)] { Deliver(rows); });
+				const size_t skipped = std::erase_if(*rows, [](const DbRow& r) { return OptI(r, 9) > kMaxChatAgeSeconds; });
+				if (skipped > 0)
+					Log::GetLog()->info("ServerComms: {} chat messages older than {} minutes not shown in game", skipped, kMaxChatAgeSeconds / 60);
+				if (!rows->empty())
+					g_queue.Post([rows = std::move(*rows)] { Deliver(rows); });
 			}
-			g_poll_busy = false;
 		});
 	}
 
@@ -605,7 +644,7 @@ namespace
 
 	void Heartbeat()
 	{
-		if (!g_worker || !ValidServerKey(g_server_key))
+		if (!g_worker || !ValidServerKey(g_server_key) || g_heartbeat_busy)
 			return;
 		std::vector<std::pair<std::string, OnlineRow>> online;
 		online.reserve(g_players.size());
@@ -625,10 +664,12 @@ namespace
 			g_fps_samples.clear();
 		}
 		const auto map = g_cfg.chat.maps.find(g_server_key);
-		const std::string display = map != g_cfg.chat.maps.end() ? map->second.label : g_server_key;
+		const std::string display = CutUtf8(map != g_cfg.chat.maps.end() ? map->second.label : g_server_key, kMaxDisplayName);
 
+		g_heartbeat_busy = true;
 		g_worker->Post([online = std::move(online), fps_cur, fps_avg, display](Db& db) mutable
 		{
+			const BusyScope busy(g_heartbeat_busy);
 			const std::string k = db.Esc(g_server_key);
 			char fps[64];
 			std::snprintf(fps, sizeof(fps), "%.1f, %.1f", fps_cur, fps_avg);
@@ -1133,6 +1174,7 @@ namespace
 			return "Length must be a number of minutes or perm";
 		std::string reason;
 		for (size_t i = 3; i < a.size(); ++i) reason += (i > 3 ? " " : "") + a[i];
+		reason = CutUtf8(reason, kMaxMuteReason);
 		const Mute m{ reason, *length == 0 ? 0 : Now() + *length, by };
 		SaveMute(key, m);
 		if (auto* pc = FindOnline(key))
@@ -1233,7 +1275,7 @@ namespace
 	std::string DisplayName()
 	{
 		const auto map = g_cfg.chat.maps.find(g_server_key);
-		return map != g_cfg.chat.maps.end() ? map->second.label : g_server_key;
+		return CutUtf8(map != g_cfg.chat.maps.end() ? map->second.label : g_server_key, kMaxDisplayName);
 	}
 
 	// Launch line and GameUserSettings.ini: RCON address/port and -ServerKey=. Works before the world
@@ -1263,10 +1305,11 @@ namespace
 
 	void PostBootHeartbeat()
 	{
-		if (!g_worker || !ValidServerKey(g_server_key))
+		if (!g_worker || !ValidServerKey(g_server_key) || g_boot_busy.exchange(true))
 			return;
 		g_worker->Post([](Db& db)
 		{
+			const BusyScope busy(g_boot_busy);
 			const std::string k = db.Esc(g_server_key);
 			const long long n = db.Exec("INSERT INTO servers (server_key, display_name, players, rcon_host, rcon_port, started_at, last_heartbeat, state) VALUES ('" +
 				k + "','" + db.Esc(g_boot_display) + "',0,'" + db.Esc(g_address.multihome) + "'," + std::to_string(g_address.rcon_port) + "," +
@@ -1481,6 +1524,7 @@ namespace
 			g_worker->Stop();
 			g_worker.reset();
 		}
+		g_poll_busy = g_flush_busy = g_start_busy = g_heartbeat_busy = g_boot_busy = false;
 		g_queue.Clear();
 		g_players.clear();
 	}
@@ -1520,6 +1564,8 @@ namespace
 			g_cursor_ready = false;
 			g_poll_busy = false;
 			g_flush_busy = false;
+			g_start_busy = false;
+			g_heartbeat_busy = false;
 			g_roster_full = true;
 			g_worker = std::make_unique<DbWorker>(g_cfg.db);
 			g_worker->Start();

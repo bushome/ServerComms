@@ -25,7 +25,8 @@ for what the plugin does; this file covers building, installing and running the 
 
 The plugin waits until the map has finished loading before it touches the database. If the database
 is unreachable, the server runs normally: chat stays on the map, outgoing messages are kept (up to
-`Intervals.OutboxCapacity`) and sent once the database answers again.
+`Intervals.OutboxCapacity`) and sent once the database answers again. Messages older than 5 minutes are
+then not shown in game on the other maps; Discord still gets them.
 
 ## Admin commands (RCON and admin console)
 

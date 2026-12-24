@@ -97,6 +97,26 @@ namespace ServerComms
 		return out;
 	}
 
+	// Cuts UTF-8 text to a number of characters, as a database column counts them.
+	inline std::string CutUtf8(const std::string& text, size_t max_chars)
+	{
+		size_t chars = 0;
+		for (size_t i = 0; i < text.size(); ++i)
+			if ((static_cast<unsigned char>(text[i]) & 0xC0) != 0x80 && ++chars > max_chars)
+				return text.substr(0, i);
+		return text;
+	}
+
+	// Column sizes in the shared database (Schema.h). A longer value is refused, and the row with it.
+	constexpr size_t kMaxPlatform = 16;
+	constexpr size_t kMaxDiscordTag = 64;
+	constexpr size_t kMaxDisplayName = 64;
+	constexpr size_t kMaxMuteReason = 300;
+
+	// Chat from other maps and Discord that is older than this isn't shown in game: after a database
+	// outage every map sends what it kept, and nobody wants to read that all at once.
+	constexpr long long kMaxChatAgeSeconds = 300;
+
 	// ------------------------------------------------------------------------------------------
 	// Small string helpers
 	// ------------------------------------------------------------------------------------------
@@ -460,6 +480,11 @@ namespace ServerComms
 			Read(match, "AdminOnly", r.match.admin_only);
 			r.tag = OptString(j, "Tag");
 			r.discord_tag = OptString(j, "DiscordTag");
+			if (r.discord_tag && CutUtf8(*r.discord_tag, kMaxDiscordTag) != *r.discord_tag)
+			{
+				warnings.push_back(r.name + ": DiscordTag is longer than " + std::to_string(kMaxDiscordTag) + " characters and was cut");
+				r.discord_tag = CutUtf8(*r.discord_tag, kMaxDiscordTag);
+			}
 			r.icon = OptString(j, "Icon");
 			if (r.icon && r.icon->empty()) r.icon.reset();
 			if (r.icon && !safe_icons.count(*r.icon))

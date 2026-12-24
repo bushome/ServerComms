@@ -6,6 +6,7 @@
 
 #include "MysqlGuards.h"
 
+#include <atomic>
 #include <condition_variable>
 #include <cstring>
 #include <deque>
@@ -41,9 +42,29 @@ namespace ServerComms
 
 		const std::string& LastError() const { return last_error_; }
 
+		// True when the server is reachable but refused the last statement's values (too long, not valid
+		// text, out of range, NULL). Sending the same row again would fail again.
+		bool RowRefused() const
+		{
+			switch (last_errno_)
+			{
+			case 1048: case 1153: case 1264: case 1265: case 1292: case 1366: case 1406:
+				return true;
+			default:
+				return false;
+			}
+		}
+
 		bool Connect()
 		{
 			Close();
+			last_errno_ = 0;
+			if (closing_ && unreachable_)
+			{
+				last_error_ = "stopping, and the database does not answer";
+				return false;
+			}
+			unreachable_ = true; // until connected
 			PluginGuards::UniqueMysql connection(mysql_init(nullptr));
 			if (!connection)
 			{
@@ -75,6 +96,7 @@ namespace ServerComms
 			const char* tz = "SET time_zone='+00:00'";
 			mysql_real_query(connection.get(), tz, static_cast<unsigned long>(strlen(tz)));
 			conn_ = std::move(connection);
+			unreachable_ = false;
 			return true;
 		}
 
@@ -161,6 +183,7 @@ namespace ServerComms
 		// Runs a statement, reconnecting once if the server went away.
 		bool Run(const std::string& sql)
 		{
+			last_errno_ = 0;
 			if (escape_failed_)
 				return false; // return the normal Exec/Query failure result; caller can retry
 			for (int attempt = 0; attempt < 2; ++attempt)
@@ -173,10 +196,16 @@ namespace ServerComms
 
 				const unsigned int err = mysql_errno(conn_.get());
 				last_error_ = mysql_error(conn_.get());
+				last_errno_ = err;
 				// 2006 = server gone away, 2013 = lost connection, 4031 = idle timeout disconnect
 				if (err == 2006 || err == 2013 || err == 4031)
 				{
 					Close();
+					if (closing_)
+					{
+						unreachable_ = true; // stopping: don't wait for it again
+						return false;
+					}
 					continue;
 				}
 				return false;
@@ -187,6 +216,9 @@ namespace ServerComms
 		DbConfig cfg_;
 		PluginGuards::UniqueMysql conn_;
 		std::string last_error_;
+		unsigned int last_errno_ = 0;          // server error of the last statement, 0 = none or no connection
+		bool unreachable_ = false;             // the last connection attempt failed (worker thread)
+		std::atomic<bool> closing_{ false };   // set by DbWorker::Stop
 	};
 
 	// Single background thread that owns the connection and runs jobs in order.
@@ -202,9 +234,12 @@ namespace ServerComms
 		void Start()
 		{
 			stop_ = false;
+			db_.closing_ = false;
 			thread_ = std::jthread([this] { Loop(); });
 		}
 
+		// Runs the jobs still queued, then stops. If the database doesn't answer, the rest are given up
+		// after one attempt: the game thread waits here, and each attempt can take 5 seconds.
 		void Stop()
 		{
 			{
@@ -213,6 +248,7 @@ namespace ServerComms
 					return;
 				stop_ = true;
 			}
+			db_.closing_ = true;
 			cv_.notify_all();
 			if (thread_.joinable())
 				thread_.join();
