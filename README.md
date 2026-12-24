@@ -49,14 +49,16 @@ Releases ship three zips: `ServerComms-ASA.zip`, `ServerComms-ASE.zip` and `Serv
 (the self-contained bot, no .NET install needed). Install, commands, configuration and build steps
 are in each folder's README.
 
-## ASA 1.3 release
+## Version 1.4
 
-[Download ASA v1.3](https://github.com/bushome/ServerComms/releases/tag/v1.3) — rebuilt against [AsaApi 3.0](https://github.com/bushome/AsaApi/releases/tag/v3.0). The published ASA ZIP matches the local package by SHA-256; its DLL reports file version `1.3.0.0`, product version `1.3`, and the bundled `PluginInfo.json` reports `1.3`.
+[Download](https://github.com/bushome/ServerComms/releases/tag/v1.4). ASA and ASE. Existing configs and databases keep working.
 
-- Coordinated ASA build/version update; no new plugin gameplay features are introduced by the version bump. Existing configs and databases should be retained.
-- AsaApi's fork release is 3.0, but the plugin-facing API compatibility value remains 2.11. The plugin's existing minimum API requirement has not been raised by this version bump.
-- The earlier empty server-key registration safeguard and bot interaction fix remain included in the release history. Only the ASA plugin archive was rebuilt in this pass; the ASE archive and companion bot were not changed.
-- Package integrity/version validation is not a substitute for individual live-server regression testing of the rebuilt plugin.
+- Bot: a command whose reply gets lost is never sent a second time or to another map, and quick clicks no longer get past a button's cooldown.
+- Bot: a button for a player goes to the map they joined last. A role or nickname that could not be set for a new link is tried again.
+- A message the database refuses is dropped instead of holding up the chat of its map.
+- After an outage, messages older than five minutes are not shown in game.
+- `/linkDiscord` reports success only when the link was saved. Mutes and unmutes are kept and written again when the database was away.
+- Reloading with changed database settings waits a few seconds at most for a host that does not answer.
 
 ## Development
 
