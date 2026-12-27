@@ -654,9 +654,16 @@ namespace
 				const bool refused = !saved && db.RowRefused();
 				if (refused)
 					Log::GetLog()->error("ServerComms: the database refused the mute of {}: {}", write.key, db.LastError());
-				else if (!saved)
-					Log::GetLog()->warn("ServerComms: the {} of {} is not saved yet, trying again: {}", write.mute ? "mute" : "unmute", write.key,
-						db.LastError());
+				// Worker thread only: one line per outage and player, not one per try.
+				static std::unordered_set<std::string> waiting;
+				if (!saved && !refused)
+				{
+					if (waiting.insert(write.key).second)
+						Log::GetLog()->warn("ServerComms: the {} of {} is not saved yet, trying again until the database answers: {}",
+							write.mute ? "mute" : "unmute", write.key, db.LastError());
+				}
+				else if (waiting.erase(write.key) > 0 && saved)
+					Log::GetLog()->info("ServerComms: the {} of {} is saved now", write.mute ? "mute" : "unmute", write.key);
 				g_queue.Post([write, finished = saved || refused] { g_unsaved_mutes.Done(write, finished); });
 			});
 		}
