@@ -38,5 +38,9 @@
     <EmbeddedResource Include="schema\*.sql" LogicalName="schema/%(Filename)%(Extension)" />
     <None Include="appsettings.example.json" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
+  
+  <Target Name="AutoPublish" AfterTargets="Build">
+  <Exec Command="dotnet publish --no-build -c $(Configuration)" />
+  </Target>
 
 </Project>
